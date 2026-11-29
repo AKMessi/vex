@@ -76,6 +76,7 @@ def revise_remotion_project(
     full_render: bool = False,
     edits: list[dict[str, Any]] | None = None,
     include_captions: bool = True,
+    staged_assets: dict[str, Path] | None = None,
 ) -> tuple[Path, Path, dict[str, Any]]:
     source = _composition_dir(project)
     props = _read_object(source / "input_props.json")
@@ -115,6 +116,13 @@ def revise_remotion_project(
     public = (source / "public").resolve()
     if not public.is_relative_to(source):
         raise ValueError("The project media directory must stay within the composition.")
+    staged_assets = staged_assets or {}
+
+    def asset_path(name: Any) -> Path:
+        if isinstance(name, str) and name in staged_assets:
+            return staged_assets[name]
+        return _project_asset(public, name)
+
     assets: dict[str, Path] = {}
     cache_parent = output_dir.expanduser().resolve() if output_dir else source.parent / "revisions"
     for name in audio_assets(timeline):
@@ -123,7 +131,7 @@ def revise_remotion_project(
 
             assets[name] = materialize_speech(cache_parent / ".speech", name, speech[name])
         else:
-            assets[name] = _project_asset(public, name)
+            assets[name] = asset_path(name)
     if output_format == "gif" and assets:
         raise ValueError("GIF delivery requires a silent timeline.")
     fps = timeline["fps"]
@@ -160,7 +168,7 @@ def revise_remotion_project(
         elif media := scene.get("media"):
             if not isinstance(media, dict):
                 raise ValueError(f"Invalid media for shot {scene['id']}.")
-            path = _project_asset(public, media.get("src"))
+            path = asset_path(media.get("src"))
         else:
             continue
         _validate_shot_media(scene["media"], path, fps, scene["duration_frames"], scene.get("source_offset_frames", 0))
@@ -168,7 +176,7 @@ def revise_remotion_project(
 
     for overlay in timeline.get("overlays", []):
         media = overlay["media"]
-        path = _project_asset(public, media["src"])
+        path = asset_path(media["src"])
         _validate_shot_media(media, path, fps, overlay["duration_frames"])
         assets[media["src"]] = path
 
@@ -397,6 +405,7 @@ def _validate_overlays(overlays: Any, frames: int) -> None:
         if (not _valid_id(identity) or identity in ids or type(track) is not int or not 1 <= track <= 64
                 or end > frames or start < cursors.get(track, 0) or not isinstance(media, dict)
                 or mode not in ("overlay", "replace", "picture_in_picture")
+                or type(row.get("opaque", False)) is not bool
                 or position not in ("top_left", "top", "top_right", "center_left", "center", "center_right",
                                     "bottom_left", "bottom", "bottom_right")
                 or type(scale) not in {float, int} or not .1 <= scale <= 1

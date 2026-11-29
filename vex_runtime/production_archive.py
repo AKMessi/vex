@@ -15,6 +15,7 @@ from state import ProjectState
 from tools.path_security import resolve_existing_project_file
 from vex_runtime.edit_graph import EditGraph
 from vex_runtime.locking import exclusive_file_lock
+from vex_runtime.media_bin import list_bin, open_bin_asset, restore_bin, validate_bin_records
 from vex_runtime.production_bundle import DELIVERIES
 from vex_runtime.production_edits import open_timeline
 from vex_runtime.studio_projects import create_project
@@ -140,8 +141,14 @@ def export_history(state: ProjectState, destination: Path) -> Path:
     attached = references(state)
     for row in attached:
         _add_object(target, open_reference(state, row["id"]))
+    media_bin = list_bin(state)
+    for asset in media_bin:
+        _, path = open_bin_asset(state, asset["id"])
+        if _add_object(target, path) != asset["sha256"]:
+            raise ValueError("A prepared media bin asset changed before export.")
     document = {"version": VERSION, "title": state.project_name, "active": len(state.timeline),
-                "direction": state.artifacts.get("production_direction"), "references": attached, "cuts": cuts}
+                "direction": state.artifacts.get("production_direction"), "references": attached,
+                "media_bin": media_bin, "cuts": cuts}
     _write(target / "archive.json", document)
     return target
 
@@ -159,6 +166,9 @@ def _load_archive(root: Path) -> tuple[dict, set[str]]:
     for row in validate_references(metadata.get("references", [])):
         _object_path(root, row["id"])
         keys.add(row["id"])
+    for asset in validate_bin_records(metadata.get("media_bin", [])):
+        _object_path(root, asset["sha256"])
+        keys.add(asset["sha256"])
     for cut in cuts:
         if not isinstance(cut, dict) or not isinstance(cut.get("suffix"), str) or cut["suffix"] not in VIDEO_SUFFIXES:
             raise ValueError("An archived cut has an invalid format.")
@@ -256,6 +266,7 @@ def open_history(root: Path, provider: str, model: str) -> ProjectState:
         cache.mkdir()
         for key in keys:
             _copy_verified(_object_path(root, key), cache / key, key)
+        restore_bin(state, archive.get("media_bin", []), cache)
         cut_root = workspace / "production_cuts"
         cut_root.mkdir()
         videos = []

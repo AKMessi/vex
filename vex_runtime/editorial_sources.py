@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import shutil
+from dataclasses import dataclass
 from pathlib import Path
 
 import config
@@ -24,7 +25,7 @@ class EditorialMedia:
             self._probe[path] = probe_video(str(path))
         return self._probe[path]
 
-    def stage(self, path: Path, *, audio: bool = False) -> str:
+    def stage(self, path: Path, *, audio: bool = False, prepared: MediaInput | None = None) -> str:
         from video_generation.remotion_revisions import IMAGE_TYPES
 
         cache_key = path, audio
@@ -35,20 +36,28 @@ class EditorialMedia:
         if not audio and suffix in IMAGE_TYPES:
             direct = True
         else:
-            metadata = self.probe(path)
+            metadata = prepared.metadata if prepared else self.probe(path)
             if audio and not metadata["has_audio"]:
                 raise ValueError(f"{path.name} contains no audio stream.")
             if not audio and not metadata["width"]:
                 raise ValueError(f"{path.name} contains no picture stream.")
             if audio:
                 direct = suffix in {".wav", ".mp3", ".m4a", ".mp4", ".webm"}
+                if prepared:
+                    codec = metadata["audio_codec"]
+                    direct = (suffix == ".wav" and codec in {"pcm_u8", "pcm_s16le", "pcm_s24le", "pcm_s32le", "pcm_f32le"}
+                              or suffix == ".m4a" and codec == "aac" or suffix == ".mp3" and codec == "mp3")
             else:
                 alpha = bool(metadata.get("has_alpha"))
                 direct = (suffix == ".mp4" and metadata["codec"] == "h264") or (
                     suffix == ".webm" and metadata["codec"] in {"vp8", "vp9", "av1"}
                 )
+                if prepared and suffix == ".mp4":
+                    direct = direct and metadata["pix_fmt"] == "yuv420p" and (
+                        not metadata["has_audio"] or metadata["audio_codec"] == "aac"
+                    )
         output_suffix = suffix if direct else ".m4a" if audio else ".webm" if alpha else ".mp4"
-        target = self.public / (file_digest(path) + output_suffix)
+        target = self.public / ((prepared.name if prepared else file_digest(path)) + output_suffix)
         if not target.exists():
             if direct:
                 shutil.copyfile(path, target)
@@ -62,11 +71,19 @@ class EditorialMedia:
                     encoding = ["-map", "0:v:0", "-map", "0:a:0?", "-c:v", "libx264", "-crf", "15", "-preset", "fast",
                                 "-vf", "pad=ceil(iw/2)*2:ceil(ih/2)*2", "-pix_fmt", "yuv420p", "-c:a", "aac",
                                 "-movflags", "+faststart"]
-                _run_command([config.FFMPEG_PATH, "-nostdin", "-v", "error", "-protocol_whitelist", "file",
+                input_options = ["-f", prepared.format] if prepared else []
+                _run_command([config.FFMPEG_PATH, "-nostdin", "-v", "error", "-protocol_whitelist", "file", *input_options,
                               "-i", str(path), *encoding, str(target)],
                              "Could not prepare editorial media for Studio")
         self._staged[cache_key] = target.name
         return target.name
+
+
+@dataclass(frozen=True)
+class MediaInput:
+    name: str
+    format: str
+    metadata: dict
 
 
 def footage_timeline(state: ProjectState, depot: EditorialMedia) -> dict:

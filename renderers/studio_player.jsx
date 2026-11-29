@@ -8,7 +8,67 @@ function timeLabel(frame, fps) {
   return `${Math.floor(seconds / 60)}:${String(seconds % 60).padStart(2, '0')}.${String(frame % fps).padStart(2, '0')}`;
 }
 
-function Timeline({initial, assetBase, plan, preview}) {
+function MediaPlacement({assets, assetBase, playhead, fps, busy, add, pause}) {
+  const [selected, setSelected] = useState('');
+  const [mode, setMode] = useState('insert');
+  const asset = assets.find(row => row.id === selected) || assets[0];
+  if (!asset) return null;
+  const placement = asset.kind === 'audio' ? 'audio' : mode === 'audio' && !asset.audio_duration ? 'insert' : mode;
+  const src = assetBase.replace(/production-asset\/$/, 'media-bin/') + encodeURIComponent(asset.id);
+  const submit = event => {
+    event.preventDefault();
+    const values = new FormData(event.currentTarget);
+    add({
+      op: 'place_media', asset: asset.id, mode: placement, at: values.get('at') || `${playhead}/${fps}`,
+      source_start: values.get('source_start') || '0', duration: values.get('duration') || null,
+      fit: values.get('fit') || 'contain', overlay_style: values.get('overlay_style'),
+      include_audio: values.has('include_audio'), gain: Number(values.get('gain') ?? 1),
+    });
+  };
+  return <details className="shot-replacement live-media-placement">
+    <summary>Place media from the bin</summary>
+    <form className="shot-form" onSubmit={submit}>
+      <label className="field">Media asset<select aria-label="Media asset" value={asset.id} disabled={busy}
+        onChange={event => setSelected(event.target.value)}>
+        {assets.map(item => <option key={item.id} value={item.id}>{item.label}</option>)}
+      </select></label>
+      <details className="shot-replacement">
+        <summary>Preview selected asset</summary>
+        {asset.kind === 'image' ? <img src={src} alt={asset.label} loading="lazy" />
+          : asset.kind === 'video' ? <video src={src} controls playsInline preload="none" onPlay={pause} />
+          : <audio src={src} controls preload="none" onPlay={pause} />}
+      </details>
+      <label className="field">Place as<select aria-label="Place as" value={placement} disabled={busy}
+        onChange={event => setMode(event.target.value)}>
+        {asset.kind !== 'audio' && <><option value="insert">Insert a shot</option><option value="overlay">Visual overlay</option></>}
+        {asset.audio_duration && <option value="audio">Independent audio track</option>}
+      </select></label>
+      <div className="delivery-range">
+        <label className="field">Timeline start (seconds)<input name="at" type="number" min="0" step="any"
+          placeholder={`Playhead · ${(playhead / fps).toFixed(2)}s`} disabled={busy} /></label>
+        {asset.kind !== 'image' && <label className="field">Source start (seconds)<input name="source_start" type="number"
+          min="0" step="any" placeholder="0" disabled={busy} /></label>}
+        <label className="field">Length (seconds)<input name="duration" type="number" min="0" step="any"
+          placeholder={asset.kind === 'image' ? '3' : 'Fit available media'} disabled={busy} /></label>
+        {placement !== 'audio' && <label className="field">Picture fit<select name="fit" disabled={busy}>
+          <option value="contain">Keep the whole image</option><option value="cover">Fill the frame</option>
+        </select></label>}
+        {placement === 'overlay' && <label className="field">Overlay style<select name="overlay_style" disabled={busy}>
+          <option value="picture_in_picture">Corner inset</option><option value="overlay">Full-frame overlay</option>
+          <option value="replace">Full-frame cutaway</option>
+        </select></label>}
+        {placement === 'audio' && <label className="field">Volume (0–1)<input name="gain" type="number"
+          min="0" max="1" step="any" defaultValue="1" disabled={busy} /></label>}
+      </div>
+      {placement === 'insert' && !!asset.audio_duration && <label>
+        <input name="include_audio" type="checkbox" defaultChecked disabled={busy} /> Include clip audio
+      </label>}
+      <button className="secondary-btn" type="submit" disabled={busy}>Add to draft</button>
+    </form>
+  </details>;
+}
+
+function Timeline({initial, assetBase, plan, preview, mediaBin}) {
   const player = useRef(null);
   const active = useRef(true);
   const dragged = useRef(null);
@@ -31,13 +91,12 @@ function Timeline({initial, assetBase, plan, preview}) {
   }, []);
 
   const seek = (frame) => player.current?.seekTo(Math.max(0, Math.min(timeline.duration_frames - 1, frame)));
-  const add = async (operation) => {
+  const updateDraft = async (next) => {
     if (busy) return;
-    const next = [...operations, operation];
     setBusy(true);
     setError('');
     try {
-      const planned = await plan(next);
+      const planned = next.length ? await plan(next) : initial;
       if (!active.current) return;
       player.current.pause();
       setTimeline(planned);
@@ -49,6 +108,7 @@ function Timeline({initial, assetBase, plan, preview}) {
       if (active.current) setBusy(false);
     }
   };
+  const add = operation => updateDraft([...operations, operation]);
   const move = (shot, target) => {
     if (!shot || shot === target) return;
     const ids = timeline.scenes.map(item => item.id);
@@ -99,7 +159,7 @@ function Timeline({initial, assetBase, plan, preview}) {
       onDragStart={() => { dragged.current = shot.id; }}
       onDragOver={event => event.preventDefault()}
       onDrop={event => { event.preventDefault(); move(dragged.current, shot.id); dragged.current = null; }}
-      onClick={() => { setSelection(shot.id); seek(shot.start_frame); }} title={shot.producer || 'Shot'}>
+      onClick={() => { setSelection(shot.id); seek(shot.start_frame); }} title={shot.label || shot.producer || 'Shot'}>
       <span>{number + 1}</span>
     </button>))}
     {audioLane('Voice', voice, timeline.audio.narration)}
@@ -110,14 +170,18 @@ function Timeline({initial, assetBase, plan, preview}) {
         onClick={() => add({op: 'audio_track_gain', id: track.id, gain: track.gain === 0 ? 1 : 0})}>
         {track.gain === 0 ? `Restore ${track.name}` : `Mute ${track.name}`}
       </button>
+      <button type="button" className="secondary-btn" disabled={busy}
+        onClick={() => add({op: 'audio_track_remove', id: track.id})}>Remove {track.name}</button>
     </div>)}
     {[...new Set((timeline.overlays || []).map(clip => clip.track))].map(track => <React.Fragment key={track}>
       {lane(`Overlay ${track}`, timeline.overlays.filter(clip => clip.track === track).map(clip => <button key={clip.id}
         type="button" className="live-segment picture" aria-pressed={selection === clip.id} style={block(clip)}
-        onClick={() => { setSelection(clip.id); seek(clip.start_frame); }} title={clip.mode || 'Overlay'}>Overlay</button>))}
+        onClick={() => { setSelection(clip.id); seek(clip.start_frame); }} title={clip.label || clip.mode || 'Overlay'}>Overlay</button>))}
     </React.Fragment>)}
     {lane('Captions', timeline.captions.map(cue => <button type="button" key={cue.id}
       className="live-segment caption" style={block(cue)} title={cue.text} onClick={() => seek(cue.start_frame)}>{cue.text}</button>))}
+    <MediaPlacement assets={mediaBin} assetBase={assetBase} playhead={playhead} fps={timeline.fps} busy={busy} add={add}
+      pause={() => player.current.pause()} />
     <div className="live-edit-controls">
       {selected && <>
         <button type="button" className="secondary-btn" disabled={busy || index < 1}
@@ -136,6 +200,8 @@ function Timeline({initial, assetBase, plan, preview}) {
       <button type="button" className="primary-btn" disabled={busy || !operations.length} onClick={() => preview(operations)}>
         Review and save
       </button>
+      {operations.length > 0 && <button type="button" className="secondary-btn" disabled={busy}
+        onClick={() => updateDraft(operations.slice(0, -1))}>Undo draft edit</button>}
     </div>
     {busy && <p role="status">Updating the draft…</p>}
     {error && <p role="alert">{error}</p>}
@@ -144,6 +210,7 @@ function Timeline({initial, assetBase, plan, preview}) {
 
 export function mount(element, options) {
   const root = createRoot(element);
-  root.render(<Timeline {...options} />);
-  return () => root.unmount();
+  const updateMedia = mediaBin => root.render(<Timeline {...options} mediaBin={mediaBin} />);
+  updateMedia(options.mediaBin);
+  return {unmount: () => root.unmount(), updateMedia};
 }

@@ -12,6 +12,7 @@ import config
 from engine import probe_video
 from state import ProjectState
 from tools.promotion import promote_working_file
+from vex_runtime.media_bin import resolve_placements
 from vex_runtime.production_references import open_reference, references
 from vex_visuals.evidence import file_digest, payload_digest
 from video_generation.production_timeline import apply_timeline_edits, cue_id
@@ -113,7 +114,7 @@ def _revision_folder(state: ProjectState, cut: object) -> Path:
     return path
 
 
-def _patch(state: ProjectState, patch: dict) -> tuple[Path, list[dict], dict]:
+def _patch(state: ProjectState, patch: dict, *, verify_assets: bool = True) -> tuple[Path, list[dict], dict, dict[str, Path]]:
     if type(patch.get("revision")) is not int or patch["revision"] != state.revision:
         raise ValueError("The project changed. Inspect the current cut and create a new proposal.")
     operations = patch.get("operations")
@@ -122,12 +123,13 @@ def _patch(state: ProjectState, patch: dict) -> tuple[Path, list[dict], dict]:
     source, trims = composition_source(state)
     path = source / "input_props.json"
     original = _validate_timeline(_read_object(path))
-    edited = apply_timeline_edits(original, [*trims, *operations])
+    resolved, assets = resolve_placements(state, operations, verify=verify_assets)
+    edited = apply_timeline_edits(original, [*trims, *resolved])
     current = apply_timeline_edits(original, trims)
     if edited == current:
         raise ValueError("This proposal does not change the cut.")
     _verify_locks(state, current, edited)
-    return source, [*trims, *operations], edited
+    return source, [*trims, *resolved], edited, assets
 
 
 def save_direction(state: ProjectState, request: dict) -> dict:
@@ -189,6 +191,12 @@ def _preview_frames(timeline: dict, operations: list[dict]) -> tuple[int, ...]:
             for index in range(count):
                 cue = cues[index * (len(cues) - 1) // max(1, count - 1)]
                 frames.add(cue["start_frame"] + cue["duration_frames"] // 2)
+        if operation["op"] == "place_media":
+            from video_generation.production_timeline import _frame
+
+            start = _frame(operation["at"], timeline["fps"])
+            if 0 <= start < timeline["duration_frames"]:
+                frames.add(start)
         if operation["op"] in {"artwork", "narration", "manim", "hyperframes", "native_code"}:
             shot = next((row for row in timeline["scenes"] if row["id"] == operation["id"]), None)
             if shot:
@@ -199,7 +207,7 @@ def _preview_frames(timeline: dict, operations: list[dict]) -> tuple[int, ...]:
 
 
 def preview_production(state: ProjectState, patch: dict) -> dict:
-    source, edits, timeline = _patch(state, patch)
+    source, edits, timeline, assets = _patch(state, patch)
     path = source / "input_props.json"
     source_digest = file_digest(path)
     frames = _preview_frames(timeline, patch["operations"])
@@ -209,7 +217,10 @@ def preview_production(state: ProjectState, patch: dict) -> dict:
         overlay_frames = {clip["start_frame"] + clip["duration_frames"] // 2 for clip in before.get("overlays", [])
                           if clip["id"] in removed and clip["start_frame"] + clip["duration_frames"] <= timeline["duration_frames"]}
         frames = tuple(sorted((*sorted(overlay_frames), *[frame for frame in frames if frame not in overlay_frames])[:12]))
-    _, manifest, receipt = revise_remotion_project(source, replacements={}, edits=edits, preview_frames=frames, output_dir=_root(state))
+    _, manifest, receipt = revise_remotion_project(
+        source, replacements={}, edits=edits, preview_frames=frames, output_dir=_root(state),
+        **({"staged_assets": assets} if assets else {}),
+    )
     if file_digest(path) != source_digest:
         raise ValueError("The source composition changed during preview.")
     draft = {"patch": patch, "source_sha256": source_digest, "receipt_sha256": payload_digest(receipt)}
@@ -331,7 +342,7 @@ def review_production(state: ProjectState, cut: str) -> dict:
     folder = _revision_folder(state, cut)
     report = _read_object(folder / "revision.json")
     draft = _read_object(folder / "proposal.json")
-    source, _, _ = _patch(state, draft["patch"])
+    source, _, _, _ = _patch(state, draft["patch"])
     receipt = report["receipt"]
     if (report.get("status") != "previewed" or payload_digest(receipt) != draft["receipt_sha256"]
             or file_digest(source / "input_props.json") != draft["source_sha256"]):
@@ -388,17 +399,20 @@ def commit_production(state: ProjectState, cut: str, *, on_progress=None) -> dic
         raise ValueError("The proposal has no matching preview evidence.")
     for row in report["receipt"]["frames"]:
         _verify_preview_frame(folder, report["receipt"], row["frame"])
-    source, edits, _ = _patch(state, draft["patch"])
+    source, edits, _, assets = _patch(state, draft["patch"])
     if file_digest(source / "input_props.json") != draft["source_sha256"]:
         raise ValueError("The saved composition changed. Preview the edit again.")
-    return deliver_production(state, source, edits, {}, expected=report, on_progress=on_progress)
+    return deliver_production(state, source, edits, {}, expected=report, on_progress=on_progress, staged_assets=assets)
 
 
 def deliver_production(state: ProjectState, source: Path, edits: list[dict], replacements: dict[str, Path],
-                       *, expected: dict | None = None, on_progress=None) -> dict:
+                       *, expected: dict | None = None, on_progress=None, staged_assets: dict[str, Path] | None = None) -> dict:
     if on_progress:
         on_progress("Rendering the revised cut", 0.2)
-    output, manifest, receipt = revise_remotion_project(source, replacements=replacements, edits=edits, output_dir=_root(state))
+    output, manifest, receipt = revise_remotion_project(
+        source, replacements=replacements, edits=edits, output_dir=_root(state),
+        **({"staged_assets": staged_assets} if staged_assets else {}),
+    )
     if not receipt["passed"]:
         raise ValueError("The revised cut failed delivery checks.")
     if expected:

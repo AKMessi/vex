@@ -3,6 +3,8 @@ from __future__ import annotations
 
 from copy import deepcopy
 from fractions import Fraction
+from itertools import count
+import math
 from typing import Any
 
 from vex_runtime.edit_graph import rational
@@ -63,18 +65,22 @@ def _intervals(items: list[dict], start: int, end: int, target: int, *, kind: st
     return mapped
 
 
+def _slice_scene(source: dict, start: int, end: int, target: int) -> dict:
+    scene = {**source, "start_frame": target, "duration_frames": end - start}
+    offset = start - source["start_frame"]
+    if offset or end - start != source["duration_frames"]:
+        scene["source_offset_frames"] = source.get("source_offset_frames", 0) + offset
+        scene["source_duration_frames"] = source.get("source_duration_frames", source["duration_frames"])
+    return scene
+
+
 def _reassemble(timeline: dict, shots: list[tuple[dict, int, int]]) -> None:
     scenes, captions, voice, overlays, markers = [], [], [], [], []
     tracks = [{**track, "clips": []} for track in timeline["audio"].get("tracks", [])]
     cursor = 0
     before_voice = _voice_clips(timeline)
     for source, start, end in shots:
-        scene = {**source, "start_frame": cursor, "duration_frames": end - start}
-        offset = start - source["start_frame"]
-        if offset or end - start != source["duration_frames"]:
-            scene["source_offset_frames"] = source.get("source_offset_frames", 0) + offset
-            scene["source_duration_frames"] = source.get("source_duration_frames", source["duration_frames"])
-        scenes.append(scene)
+        scenes.append(_slice_scene(source, start, end, cursor))
         captions.extend(_intervals(timeline["captions"], start, end, cursor, kind="caption"))
         voice.extend(_intervals(before_voice, start, end, cursor, kind="audio"))
         overlays.extend(_intervals(timeline.get("overlays", []), start, end, cursor, kind="overlay"))
@@ -98,6 +104,124 @@ def _frame(value: object, fps: int) -> int:
     seconds = rational(value)
     # Round once to the composition grid, using a deterministic half-up rule.
     return int((seconds * fps + Fraction(1, 2)) // 1)
+
+
+def _insert_picture(timeline: dict, shot: dict) -> None:
+    at, length, total = shot["start_frame"], shot["duration_frames"], timeline["duration_frames"]
+    left, right = [], []
+    for source in timeline["scenes"]:
+        start = source["start_frame"]
+        end = start + source["duration_frames"]
+        if end <= at:
+            left.append(source)
+        elif start >= at:
+            right.append({**source, "start_frame": start + length})
+        else:
+            left.append(_slice_scene(source, start, at, start))
+            tail = {**source, "id": "shot_" + payload_digest([source["id"], at, shot["id"]])[:24]}
+            right.append(_slice_scene(tail, at, end, at + length))
+
+    def ripple(rows: list[dict], kind: str) -> list[dict]:
+        result = []
+        for item in rows:
+            start = item["start_frame"]
+            if start + item["duration_frames"] <= at:
+                result.append(item)
+            elif start >= at:
+                result.append({**item, "start_frame": start + length})
+            else:
+                result.extend(_intervals([item], 0, at, 0, kind=kind))
+                result.extend(_intervals([item], at, total, at + length, kind=kind))
+        return result
+
+    timeline["scenes"] = [*left, shot, *right]
+    timeline["captions"] = ripple(timeline["captions"], "caption")
+    if "overlays" in timeline:
+        timeline["overlays"] = ripple(timeline["overlays"], "overlay")
+    for marker in timeline.get("markers", []):
+        if marker["start_frame"] >= at:
+            marker["start_frame"] += length
+    audio = timeline["audio"]
+    for track in audio.get("tracks", []):
+        track["clips"] = ripple(track["clips"], "audio")
+    if at < total and (voice := _voice_clips(timeline)):
+        audio.update(narration="", voice_clips=ripple(voice, "audio"))
+    elif audio.get("narration"):
+        audio.update(narration="", voice_clips=_voice_clips(timeline))
+    timeline["duration_frames"] += length
+
+
+def _place_media(timeline: dict, operation: dict) -> None:
+    asset = operation.get("media_spec")
+    if not isinstance(asset, dict):
+        raise ValueError("Choose a prepared project asset to place on the timeline.")
+    mode, kind = operation.get("mode"), asset["kind"]
+    if mode not in ("insert", "overlay", "audio"):
+        raise ValueError("Choose insert, overlay, or audio placement.")
+    if (mode == "audio" and not asset["audio_duration"]) or (mode != "audio" and kind == "audio"):
+        raise ValueError("Choose a media asset that has the required picture or audio.")
+    fps, total = timeline["fps"], timeline["duration_frames"]
+    at = _frame(operation.get("at"), fps)
+    trim = _frame(operation.get("source_start", 0), fps)
+    duration = asset["audio_duration"] if mode == "audio" else asset["duration"]
+    available = math.floor(duration * fps + 0.00001) - trim if duration is not None else None
+    requested = operation.get("duration")
+    if requested is None:
+        length = available if available is not None else 3 * fps
+        if mode != "insert":
+            length = min(length, total - at)
+    else:
+        length = _frame(requested, fps)
+    if (not 0 <= at <= total or trim < 0 or length <= 0 or (mode != "insert" and at + length > total)
+            or (mode == "insert" and total + length >= 2**31) or (available is not None and length > available)
+            or (kind == "image" and trim != 0)):
+        raise ValueError("The placement must fit the selected source and timeline ranges.")
+    gain = operation.get("gain", 1)
+    fit = operation.get("fit", "contain")
+    include_audio = operation.get("include_audio", True)
+    if (type(gain) not in {int, float} or not 0 <= gain <= 1 or fit not in ("contain", "cover")
+            or type(include_audio) is not bool):
+        raise ValueError("Choose contain or cover, and an audio gain from 0 to 1.")
+    audio, overlays = timeline["audio"], timeline.get("overlays", [])
+    prefix = "placed_" + payload_digest([asset["id"], mode, at, trim, length])[:20]
+    used = {row["id"] for row in (*timeline["scenes"], *overlays, *audio.get("tracks", []))}
+    identity = next(name for index in count(1) if (name := f"{prefix}_{index}") not in used)
+    interval = {"id": identity, "start_frame": at, "duration_frames": length}
+    picture = {"src": asset["src"], "kind": kind, "fit": fit, "trim_start_frame": trim,
+               "transparent": asset["transparent"]}
+    sound = {**interval, "src": asset["src"], "trim_start_frame": trim, "gain": gain}
+    if mode == "overlay":
+        style = operation.get("overlay_style", "picture_in_picture")
+        if style not in ("picture_in_picture", "overlay", "replace"):
+            raise ValueError("Choose inset, full-frame overlay, or full-frame cutaway.")
+        track = max((row["track"] for row in overlays
+                     if row["start_frame"] < at + length and row["start_frame"] + row["duration_frames"] > at),
+                    default=0) + 1
+        if track > 64:
+            raise ValueError("Too many visual layers overlap this range.")
+        placed = {**interval, "track": track, "mode": style, "media": picture, "label": asset["label"]}
+        if style == "replace":
+            placed["opaque"] = True
+        timeline["overlays"] = sorted([*overlays, placed], key=lambda row: (row["track"], row["start_frame"]))
+        return
+    if mode == "insert":
+        _insert_picture(timeline, {**interval, "media": picture, "producer": "local_media", "label": asset["label"]})
+        audio_frames = math.floor((asset["audio_duration"] or 0) * fps + 0.00001)
+        sound["duration_frames"] = min(length, audio_frames - trim)
+        if not include_audio or not gain or sound["duration_frames"] <= 0:
+            return
+    tracks = audio.setdefault("tracks", [])
+    if mode == "insert":
+        linked = next((track for track in tracks if track["id"] == "bin_clip_audio"), None)
+        if linked is not None:
+            linked["clips"] = sorted([*linked["clips"], sound], key=lambda row: row["start_frame"])
+            return
+        identity, name = "bin_clip_audio", "Inserted clip audio"
+    else:
+        name = asset["label"]
+    if len(tracks) >= 32:
+        raise ValueError("This cut already has 32 independent audio tracks.")
+    tracks.append({"id": identity, "name": name, "clips": [sound]})
 
 
 def apply_timeline_edits(timeline: dict, operations: list[dict[str, Any]]) -> dict:
@@ -209,6 +333,14 @@ def compile_timeline_edits(timeline: dict, operations: list[dict[str, Any]]) -> 
             if track is None or type(gain) not in {int, float} or not 0 <= gain <= 1:
                 raise ValueError("Select an audio track and a gain between zero and one.")
             track["gain"] = gain
+        elif kind == "place_media":
+            _place_media(result, operation)
+        elif kind == "audio_track_remove":
+            tracks = result["audio"].get("tracks", [])
+            retained = [track for track in tracks if track["id"] != operation.get("id")]
+            if len(retained) == len(tracks):
+                raise ValueError("Choose an independent audio track to remove.")
+            result["audio"]["tracks"] = retained
         elif kind == "overlay_remove":
             rows = result.get("overlays", [])
             retained = [row for row in rows if row["id"] != operation.get("id")]
