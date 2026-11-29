@@ -11,6 +11,7 @@ import config
 from state import ProjectState
 from vex_runtime.hyperframes import resolve_node_executable
 from vex_runtime.locking import exclusive_file_lock
+from vex_runtime.media_bin import open_bin_filename
 from vex_runtime.paths import data_dir
 from vex_runtime.production_edits import open_timeline
 from vex_visuals.evidence import file_digest, payload_digest
@@ -68,9 +69,9 @@ def build_studio_player() -> Path:
 def live_media(state: ProjectState, name: str) -> Path:
     root, timeline = open_timeline(state)
     allowed = audio_assets(timeline) | picture_assets(timeline)
-    if name not in allowed:
-        raise FileNotFoundError("This asset is not in the current cut.")
-    return _project_asset(root / "public", name)
+    if name in allowed:
+        return _project_asset(root / "public", name)
+    return open_bin_filename(state, name)[1]
 
 
 def live_timeline(state: ProjectState, patch: dict | None = None) -> dict:
@@ -81,21 +82,24 @@ def live_timeline(state: ProjectState, patch: dict | None = None) -> dict:
 
         operations = patch.get("operations")
         allowed = {"caption", "canvas", "music_gain", "voice_gain", "split", "reorder", "trim", "remove_range",
-                   "audio_track_gain", "overlay_remove"}
+                   "audio_track_gain", "audio_track_remove", "overlay_remove", "place_media"}
         if not isinstance(operations, list) or any(
             not isinstance(item, dict) or not isinstance(item.get("op"), str) or item["op"] not in allowed
             for item in operations
         ):
             raise ValueError("This change needs a rendered preview.")
-        _, _, timeline = _patch(state, patch)
+        _, _, timeline, _ = _patch(state, patch, verify_assets=False)
     return {**timeline, "captions": [{**cue, "id": cue_id(cue)} for cue in timeline["captions"]]}
 
 
 def waveform(state: ProjectState, name: str) -> Path:
     _, timeline = open_timeline(state)
-    if name not in audio_assets(timeline):
-        raise FileNotFoundError("This asset is not on an audio track.")
-    source = live_media(state, name)
+    if name in audio_assets(timeline):
+        source = live_media(state, name)
+    else:
+        asset, source = open_bin_filename(state, name)
+        if not asset["audio_duration"]:
+            raise FileNotFoundError("This asset does not have an audio stream.")
     root = Path(state.working_dir).resolve() / ".waveforms"
     if root.resolve() != root:
         raise ValueError("Waveforms must stay in the project workspace.")

@@ -57,6 +57,7 @@ from vex_runtime.production_edits import (
     review_production, save_direction, subtitle_patch,
 )
 from vex_runtime.production_delivery import publish_delivery, read_delivery
+from vex_runtime.media_bin import EXTENSIONS as MEDIA_BIN_EXTENSIONS, import_bin_asset, list_bin, open_bin_asset
 from vex_web.task_store import StudioTaskStore
 from video_generation.production_captions import MAX_SUBTITLE_BYTES
 
@@ -640,6 +641,7 @@ def _project_detail(state: ProjectState) -> dict[str, Any]:
             pass
     return {
         "deliveries": _recent_deliveries(state),
+        "media_bin": list_bin(state),
         "project": {
             "project_id": state.project_id,
             "short_id": state.project_id[:8],
@@ -1509,6 +1511,10 @@ class VexRequestHandler(BaseHTTPRequestHandler):
         if len(segments) == 5 and segments[3] == "production-reference":
             self._send_file_range(open_reference(state, segments[4]))
             return
+        if len(segments) == 5 and segments[3] == "media-bin":
+            _, asset = open_bin_asset(state, segments[4])
+            self._send_file_range(asset)
+            return
         if len(segments) == 5 and segments[3] == "delivery":
             target = _delivery_path(state, segments[4])
             report = read_delivery(target)
@@ -1530,6 +1536,9 @@ class VexRequestHandler(BaseHTTPRequestHandler):
             return
         state = _project_state(segments[2])
         action = segments[3]
+        if action == "media-bin":
+            self._import_bin_media(state)
+            return
         if action == "replace-shot":
             self._replace_shot(state)
             return
@@ -1639,6 +1648,30 @@ class VexRequestHandler(BaseHTTPRequestHandler):
             self._send_json(self._project_payload(renamed_state))
             return
         self._send_error(404, "Project action not found.")
+
+    def _import_bin_media(self, state: ProjectState) -> None:
+        content_type = self.headers.get("Content-Type") or ""
+        if content_type.split(";", 1)[0].strip().lower() != "multipart/form-data":
+            raise WebRequestError(HTTPStatus.UNSUPPORTED_MEDIA_TYPE, "Choose local media to import.")
+        length = self._content_length(MAX_UPLOAD_BYTES + MAX_MULTIPART_OVERHEAD_BYTES)
+        _, uploaded = _stream_multipart_form(
+            self.rfile, length, content_type, extensions=MEDIA_BIN_EXTENSIONS, fields_allowed=frozenset({"file"}),
+        )
+        if uploaded is None:
+            raise ValueError("Choose local media to import.")
+
+        def prepare(task: WebTask) -> dict[str, Any]:
+            self.tasks.production_progress(task, "Preparing media for playback", 0.2)
+            asset = import_bin_asset(_project_state(state.project_id), uploaded.path, label=uploaded.filename)
+            return {"success": True, "message": "Media ready in the project bin.", "asset": asset["id"]}
+
+        try:
+            task = self.tasks.submit(state.project_id, "media-bin", "Importing media", prepare,
+                                     on_finished=lambda: _clear_upload(uploaded.path))
+        except BaseException:
+            _clear_upload(uploaded.path)
+            raise
+        self._send_json(self.tasks.snapshot(task.task_id) or task.to_dict(), 202)
 
     def _attach_reference(self, state: ProjectState) -> None:
         content_type = self.headers.get("Content-Type") or ""

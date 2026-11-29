@@ -229,6 +229,7 @@ def probe_video(path: str, *, input_format: str | None = None) -> dict:
         "color_range": video_stream.get("color_range"),
         "video_bit_rate": int(video_bitrate or 0),
         "has_audio": audio_stream is not None,
+        "audio_duration_sec": _stream_duration(audio_stream) if audio_stream else None,
         "audio_codec": audio_stream.get("codec_name", "unknown") if audio_stream else None,
         "audio_bit_rate": int(audio_bitrate or 0) if audio_bitrate else 0,
         "audio_channels": int(audio_stream.get("channels") or 0) if audio_stream else 0,

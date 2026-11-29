@@ -2766,6 +2766,54 @@ def production_cut_command(
         raise typer.Exit(code=1) from exc
 
 
+@app.command("media-bin")
+def media_bin_command(
+    files: list[Path] | None = typer.Argument(None, help="Local video, image, or audio files to import."),
+    project: str = typer.Option(..., help="Studio project ID."),
+) -> None:
+    """List or import reusable media for an existing project."""
+    from vex_runtime.media_bin import import_bin_asset, list_bin
+
+    try:
+        config.reload_settings()
+        state = ProjectState.load(project)
+        rows = [import_bin_asset(state, path) for path in files] if files else list_bin(state)
+        typer.echo(json.dumps(rows, ensure_ascii=False, indent=2))
+    except (ValueError, OSError, RuntimeError, VideoEngineError) as exc:
+        console.print(Text(str(exc), style="red"))
+        raise typer.Exit(code=1) from exc
+
+
+@app.command("place-media")
+def place_media_command(
+    asset: str,
+    project: str = typer.Option(..., help="Studio project ID."),
+    mode: str = typer.Option("insert", help="Insert into the cut, add an overlay, or add audio."),
+    at: str = typer.Option(..., help="Timeline position in seconds."),
+    source_start: str = typer.Option("0", help="Source position in seconds."),
+    duration: str | None = typer.Option(None, help="Length in seconds."),
+    fit: str = typer.Option("contain", help="Contain or cover the picture area."),
+    overlay_style: str = typer.Option("picture_in_picture", help="picture_in_picture, overlay, or replace."),
+    gain: float = typer.Option(1.0, help="Volume from zero to one."),
+    mute: bool = typer.Option(False, "--mute", help="Leave sound from inserted video out of the cut."),
+) -> None:
+    """Preview a media placement for review with production-cut --commit."""
+    from vex_runtime.production_edits import preview_production
+
+    try:
+        config.reload_settings()
+        state = ProjectState.load(project)
+        operation = {"op": "place_media", "asset": asset, "mode": mode, "at": at, "source_start": source_start,
+                     "duration": duration, "fit": fit, "overlay_style": overlay_style, "gain": gain,
+                     "include_audio": not mute}
+        report = preview_production(state, {"revision": state.revision, "operations": [operation]})
+        report["directory"] = str(Path(state.working_dir) / "production_cuts" / report["cut"])
+        typer.echo(json.dumps(report, ensure_ascii=False, indent=2))
+    except (ValueError, OSError, RuntimeError, VideoEngineError) as exc:
+        console.print(Text(str(exc), style="red"))
+        raise typer.Exit(code=1) from exc
+
+
 @app.command("deliver")
 def deliver_command(
     output: Path = typer.Argument(..., help="New .zip delivery file."),

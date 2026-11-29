@@ -744,6 +744,23 @@ function renderDelivery() {
   </section>`;
 }
 
+function renderMediaBin() {
+  const assets = array(state.detail?.media_bin);
+  const busy = isBusy() ? 'disabled' : '';
+  const editable = state.detail?.production?.shots?.length > 0;
+  return `<section class="card timeline-card">
+    <div class="timeline-headline"><h3>Project media</h3><span>${assets.length} ${assets.length === 1 ? 'asset' : 'assets'}</span></div>
+    <form data-form="media-bin" class="shot-form">
+      <label class="field">Import footage, images, or sound<input name="file" type="file" required ${busy}
+        accept=".mp4,.mov,.m4v,.webm,.mkv,.avi,.png,.jpg,.jpeg,.webp,.wav,.mp3,.m4a,.aac,.flac,.ogg,.opus"></label>
+      <button class="secondary-btn" type="submit" ${busy}>Add to media bin</button>
+    </form>
+    ${assets.length && editable && state.mediaKind !== 'live'
+      ? '<button class="secondary-btn media-bin-open" type="button" data-media="live">Place media on live timeline</button>'
+      : ''}
+  </section>`;
+}
+
 function renderStudio() {
   const current = project();
   if (state.loadingDetail) return '<div class="loading-panel" role="status">Opening project…</div>';
@@ -754,7 +771,7 @@ function renderStudio() {
     ${state.detail?.media?.available ? `<a class="secondary-btn" href="${esc(state.detail.media.current)}" download="${esc(state.detail.media.download_name)}">Download cut</a>` : ''}
   </div></div>
     <div class="editor-grid"><section class="card conversation-panel"><header class="card-header"><h3>Conversation</h3><span class="conversation-model">${esc(current.model || current.provider)}</span></header><div id="conversation" class="conversation" aria-label="Edit conversation">${renderMessages()}</div>${renderComposer()}</section>
-    <div class="preview-column">${renderVideoCard()}${renderDelivery()}${renderProductionTimeline() || renderTimeline()}${renderProductionEditing()}${renderMediaSearch()}${renderTrace()}</div></div>`;
+    <div class="preview-column">${renderVideoCard()}${renderMediaBin()}${renderDelivery()}${renderProductionTimeline() || renderTimeline()}${renderProductionEditing()}${renderMediaSearch()}${renderTrace()}</div></div>`;
 }
 
 function renderProjects() {
@@ -831,7 +848,7 @@ function renderTaskStatus() {
   if (textarea) textarea.disabled = busy;
   document.querySelectorAll('.composer-card .send-btn, .composer-card .quick-action').forEach((button) => { button.disabled = busy; });
   document.querySelectorAll('[data-form="shot-revision"] select, [data-form="shot-revision"] input, [data-form="shot-revision"] button').forEach((control) => { control.disabled = busy; });
-  document.querySelectorAll('[data-form="delivery"] :is(input,select,button), [data-form="production-subtitles"] :is(input,button)')
+  document.querySelectorAll('[data-form="delivery"] :is(input,select,button), [data-form="production-subtitles"] :is(input,button), [data-form="media-bin"] :is(input,button)')
     .forEach((control) => { control.disabled = busy; });
   const delivery = document.getElementById('delivery-status');
   if (delivery && state.task?.kind === 'delivery') delivery.textContent = busy ? state.task.message || 'Preparing delivery…' : '';
@@ -916,21 +933,28 @@ function loadLivePlayer() {
 
 async function bindLivePlayer() {
   const root = document.getElementById('vex-live-player');
-  if (!root || root.dataset.loading) return;
+  if (!root) return;
+  if (root.dataset.loading) {
+    root.updateMedia?.(array(state.detail?.media_bin));
+    return;
+  }
   root.dataset.loading = 'true';
   const projectId = state.selectedId;
   const base = `/api/projects/${encodeURIComponent(projectId)}/`;
   try {
     const [player, current] = await Promise.all([loadLivePlayer(), api(base + 'production-live')]);
     if (!root.isConnected) return;
-    unmountLive = player.mount(root, {
+    const mounted = player.mount(root, {
       initial: current.timeline, assetBase: base + 'production-asset/',
+      mediaBin: array(state.detail?.media_bin),
       plan: async operations => (await api(base + 'production-live', {
         method: 'POST', headers: {'Content-Type': 'application/json'},
         body: JSON.stringify({revision: current.revision, operations}),
       })).timeline,
       preview: operations => submitProductionEdit('production-preview', {revision: current.revision, operations}),
     });
+    unmountLive = mounted.unmount;
+    root.updateMedia = mounted.updateMedia;
   } catch (error) {
     if (root.isConnected) root.querySelector('[role="status"]').textContent = error.message;
   }
@@ -1505,6 +1529,7 @@ document.addEventListener('submit', (event) => {
   }
   if (event.target.matches('[data-form="production"]')) sendProduction();
   if (event.target.matches('[data-form="shot-revision"]')) replaceShot(event.target);
+  if (event.target.matches('[data-form="media-bin"]')) submitProductionEdit('media-bin', new FormData(event.target));
   if (event.target.matches('[data-form="delivery"]')) {
     const form = new FormData(event.target);
     submitProductionEdit('delivery', {

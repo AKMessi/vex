@@ -828,6 +828,25 @@ vex web --open
 vex web --port 5174
 ```
 
+### Edit with multiple media sources
+
+Add files under **Project media**, then open **Live timeline → Place media from
+the bin**. Use a source range as a new shot, layer a graphic or video over an
+existing shot, or add an independent audio track. Inserting a shot makes room
+for it and moves later picture, captions, and linked audio together. Overlays
+and audio tracks keep the cut length. Play the draft in Studio, then select
+**Review and save** to create a verified revision.
+
+Vex keeps one prepared copy of each unique import in the media bin. Reuse files
+after moving their originals, and take the full media bin with you when you
+export a `production-archive`. Open raw footage as an editable cut first.
+
+```bash
+vex media-bin --project <project-id> second-camera.mov logo.png music.flac
+vex place-media <asset-id> --project <project-id> --mode insert --at 8 --source-start 2 --duration 4
+vex production-cut --project <project-id> --commit <preview-cut-id>
+```
+
 ### Publish a cut
 
 Open **Delivery** in Studio to package your saved cut or a clip. Set start and

@@ -632,7 +632,8 @@ const OverlayClip = ({clip, asset, interactive}) => {
   const media = clip.media;
   const justifyContent = position.startsWith('top') ? 'flex-start' : position.startsWith('bottom') ? 'flex-end' : 'center';
   const alignItems = position.endsWith('left') ? 'flex-start' : position.endsWith('right') ? 'flex-end' : 'center';
-  return <AbsoluteFill style={{opacity: alpha, padding: pip ? margin : 0, justifyContent, alignItems}}>
+  return <AbsoluteFill style={{opacity: alpha, padding: pip ? margin : 0, justifyContent, alignItems,
+    backgroundColor: clip.opaque ? '#111821' : 'transparent'}}>
     {media.kind === 'video'
       ? <Video src={asset(media.src)} style={style} trimBefore={media.trim_start_frame} playbackRate={media.playback_rate ?? 1}
           {...(!interactive && media.transparent ? {transparent: true} : {})} muted />
