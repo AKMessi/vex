@@ -152,6 +152,7 @@ def footage_timeline(state: ProjectState, depot: EditorialMedia) -> dict:
 
 
 def deliver_editorial(job: Path, timeline: dict, *, existing: Path | None = None) -> Path:
+    from video_generation.production_timeline import picture_assets
     from video_generation.remotion_delivery import check_remotion_delivery
     from video_generation.remotion_project import render_remotion_project, stage_remotion_runtime
     from video_generation.remotion_revisions import _project_asset, _validate_shot_media, _validate_timeline, _write
@@ -175,5 +176,7 @@ def deliver_editorial(job: Path, timeline: dict, *, existing: Path | None = None
     if not receipt["passed"]:
         raise ValueError(f"Editorial delivery failed verification: {', '.join(receipt['issues'])}")
     _write(job / "revision.json", {"version": "vex-remotion-revision-v1", "status": "verified",
-                                   "output": output.name, "receipt": receipt})
+                                   "output": output.name, "receipt": receipt,
+                                   "asset_sha256": {name: file_digest(_project_asset(job / "public", name))
+                                                    for name in picture_assets(timeline)}})
     return output

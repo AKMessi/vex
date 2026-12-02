@@ -2893,6 +2893,7 @@ def deliver_command(
     captions: str = typer.Option("burned", help="Choose burned, clean, or both."),
     revision: int | None = typer.Option(None, help="Require this saved project revision."),
     version: str | None = typer.Option(None, "--version", help="Export a named cut by name or ID."),
+    audio_profile: str = typer.Option("original", "--audio-profile", help="original, web (-16 LUFS), or broadcast (-23 LUFS)."),
 ) -> None:
     """Package publishable MP4 video, subtitles, and an integrity manifest."""
     from vex_runtime.production_delivery import publish_delivery
@@ -2907,6 +2908,7 @@ def deliver_command(
         report = publish_delivery(state, output, {
             "revision": state.revision if revision is None else revision, "start": start, "end": end,
             "captions": captions,
+            "audio_profile": audio_profile,
         }, cut_version=card)
         typer.echo(json.dumps({"output": str(output.absolute()), **report}, ensure_ascii=False, indent=2))
     except (ValueError, OSError, RuntimeError, VideoEngineError) as exc:

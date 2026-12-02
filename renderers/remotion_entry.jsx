@@ -655,22 +655,22 @@ const AudioClips = ({clips, name, gain, asset}) => clips.map((clip) => <Sequence
   <TimedAudio clip={clip} gain={gain} asset={asset} />
 </Sequence>);
 
-export const GeneratedVideo = ({timeline, assetBase}) => {
+export const GeneratedVideo = ({timeline, assetBase, audioOnly = false}) => {
   const {fps, durationInFrames, width, height} = useVideoConfig();
   const fadeFrames = Math.max(1, Math.min(Math.max(1, Math.round(fps * 0.6)), Math.floor(durationInFrames / 2)));
   const asset = (name) => assetBase ? assetBase + encodeURIComponent(name) : staticFile(name);
   return <AbsoluteFill style={{backgroundColor: '#111821'}}>
-    {timeline.scenes.map((scene) => <Sequence key={scene.id} name={scene.id} from={scene.start_frame} durationInFrames={scene.duration_frames}>
+    {!audioOnly && timeline.scenes.map((scene) => <Sequence key={scene.id} name={scene.id} from={scene.start_frame} durationInFrames={scene.duration_frames}>
       <ShotWindow.Provider value={scene}>
         <GeneratedScene scene={scene} asset={asset} interactive={Boolean(assetBase)} />
         {scene.transition === 'accent_wipe' && <FilmWipe color={scene.transition_color} />}
       </ShotWindow.Provider>
     </Sequence>)}
-    {(timeline.overlays || []).map(clip => <Sequence key={clip.id} name={`Overlay ${clip.track}`}
+    {!audioOnly && (timeline.overlays || []).map(clip => <Sequence key={clip.id} name={`Overlay ${clip.track}`}
       from={clip.start_frame} durationInFrames={clip.duration_frames}>
       <OverlayClip clip={clip} asset={asset} interactive={Boolean(assetBase)} />
     </Sequence>)}
-    {timeline.captions.map((caption) => <Sequence key={caption.start_frame} from={caption.start_frame} durationInFrames={caption.duration_frames} name="Caption">
+    {!audioOnly && timeline.captions.map((caption) => <Sequence key={caption.start_frame} from={caption.start_frame} durationInFrames={caption.duration_frames} name="Caption">
       <AbsoluteFill style={{justifyContent: 'flex-end', alignItems: 'center', padding: `0 8% ${height * 0.055}px`}}>
         <div style={{backgroundColor: '#090D15E8', color: '#FFFFFF', font: `600 ${Math.min(width * 0.043, height * 0.045)}px/1.2 Arial, sans-serif`, textAlign: 'center', borderRadius: 8, padding: '0.3em 0.65em', overflowWrap: 'anywhere', whiteSpace: 'pre-line', maxWidth: '100%'}}>{caption.text}</div>
       </AbsoluteFill>

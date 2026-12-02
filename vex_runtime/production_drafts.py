@@ -16,7 +16,7 @@ from video_generation.production_timeline import cue_id
 
 LIVE_OPERATIONS = {
     "caption", "canvas", "music_gain", "voice_gain", "split", "reorder", "trim", "remove_range",
-    "audio_track_gain", "audio_track_remove", "overlay_remove", "place_media", "marker_set", "marker_remove",
+    "audio_track_gain", "audio_track_remove", "audio_clip_mix", "overlay_remove", "place_media", "marker_set", "marker_remove",
 }
 _ID = re.compile(r"[a-f0-9]{64}")
 _MAX_BYTES = 64 * 1024
