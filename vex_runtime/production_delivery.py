@@ -133,7 +133,8 @@ def _sealed_source(manifest: Path, master: Path, props_digest: str, sha256: str)
 
 
 def publish_delivery(state: ProjectState, destination: Path, request: Mapping, *,
-                     on_progress: Callable[[str, float], None] | None = None) -> dict:
+                     on_progress: Callable[[str, float], None] | None = None,
+                     cut_version: Mapping | None = None) -> dict:
     """Write one ZIP for a pinned revision and a half-open range of its frame clock."""
     if type(request.get("revision")) is not int or request["revision"] != state.revision:
         raise ValueError("The cut changed. Refresh it before exporting.")
@@ -215,6 +216,8 @@ def publish_delivery(state: ProjectState, destination: Path, request: Mapping, *
             "start_frame": start, "end_frame": end, "fps": fps, "width": timeline["width"], "height": timeline["height"],
             "caption_mode": mode, "caption_count": caption_count, "videos": videos,
         }
+        if cut_version:
+            report["cut_version"] = {key: cut_version[key] for key in ("id", "name")}
         archive = folder / "delivery.zip"
         with ZipFile(archive, "w") as bundle:
             report["files"] = {name: _package_file(bundle, name, path) for name, path in files.items()}

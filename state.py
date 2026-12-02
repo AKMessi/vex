@@ -149,6 +149,7 @@ class ProjectState:
         *,
         asset_record: dict[str, Any] | None = None,
         cache_entry: dict[str, Any] | None = None,
+        previous_cut: dict | None = None,
     ) -> None:
         self.updated_at = utc_now_iso()
         self.schema_version = PROJECT_STATE_SCHEMA_VERSION
@@ -166,6 +167,7 @@ class ProjectState:
                 legacy_path=self.state_path,
                 asset_record=asset_record,
                 cache_entry=cache_entry,
+                **({"previous_cut": previous_cut} if previous_cut is not None else {}),
             )
             payload = json.dumps(asdict(self), indent=2)
             temp_path: Path | None = None

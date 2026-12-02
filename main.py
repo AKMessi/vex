@@ -2814,6 +2814,29 @@ def place_media_command(
         raise typer.Exit(code=1) from exc
 
 
+@app.command("cut-version")
+def cut_version_command(
+    project: str = typer.Option(..., help="Studio project ID."),
+    save: str | None = typer.Option(None, help="Save the current cut under this name."),
+    restore: str | None = typer.Option(None, help="Open a saved cut by name or ID for editing."),
+) -> None:
+    """List, save, or reopen named cuts in a project."""
+    from vex_runtime.cut_versions import list_versions, restore_version, save_version
+
+    try:
+        config.reload_settings()
+        if save is not None and restore is not None:
+            raise ValueError("Choose one of --save or --restore.")
+        state = ProjectState.load(project)
+        report = save_version(state, save) if save is not None else (
+            restore_version(state, restore) if restore is not None else list_versions(state)
+        )
+        typer.echo(json.dumps(report, ensure_ascii=False, indent=2))
+    except (ValueError, OSError, RuntimeError) as exc:
+        console.print(Text(str(exc), style="red"))
+        raise typer.Exit(code=1) from exc
+
+
 @app.command("deliver")
 def deliver_command(
     output: Path = typer.Argument(..., help="New .zip delivery file."),
@@ -2822,17 +2845,22 @@ def deliver_command(
     end: str | None = typer.Option(None, help="End time in seconds, exclusive."),
     captions: str = typer.Option("burned", help="Choose burned, clean, or both."),
     revision: int | None = typer.Option(None, help="Require this saved project revision."),
+    version: str | None = typer.Option(None, "--version", help="Export a named cut by name or ID."),
 ) -> None:
     """Package publishable MP4 video, subtitles, and an integrity manifest."""
     from vex_runtime.production_delivery import publish_delivery
+    from vex_runtime.cut_versions import load_version
 
     try:
         config.reload_settings()
         state = ProjectState.load(project)
+        card = None
+        if version is not None:
+            card, state = load_version(state, version)
         report = publish_delivery(state, output, {
             "revision": state.revision if revision is None else revision, "start": start, "end": end,
             "captions": captions,
-        })
+        }, cut_version=card)
         typer.echo(json.dumps({"output": str(output.absolute()), **report}, ensure_ascii=False, indent=2))
     except (ValueError, OSError, RuntimeError, VideoEngineError) as exc:
         console.print(Text(str(exc), style="red"))

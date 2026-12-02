@@ -76,6 +76,7 @@ let createController = null;
 let modalReturnAction = '';
 let playerScript;
 let unmountLive;
+let cutComparison = null;
 
 function esc(value) {
   return String(value ?? '').replace(/[&<>'"]/g, (char) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', "'": '&#39;', '"': '&quot;' }[char]));
@@ -714,19 +715,24 @@ function renderProjectCards(limit = null) {
 function renderDelivery() {
   const cut = state.detail?.production;
   const deliveries = array(state.detail?.deliveries);
-  if (!cut?.shots?.length && !deliveries.length) return '';
+  const versions = array(state.detail?.cut_versions).filter(row => row.editable);
+  const canExport = cut?.shots?.length || versions.length;
+  if (!canExport && !deliveries.length) return '';
   const busy = isBusy() ? 'disabled' : '';
   const projectId = encodeURIComponent(state.selectedId);
   return `<section class="card timeline-card">
     <div class="timeline-headline"><h3>Delivery</h3></div>
-    ${cut?.shots?.length ? `<form class="shot-form" data-form="delivery">
+    ${canExport ? `<form class="shot-form" data-form="delivery">
       <p class="muted">Export the saved cut as MP4 with SRT and WebVTT subtitles when captions are available.</p>
+      ${versions.length ? `<label class="field">Cut to export<select name="version" ${busy}>
+        ${cut?.shots?.length ? '<option value="">Working cut</option>' : ''}${versions.map(row => option(row.id, row.name, '')).join('')}
+      </select></label>` : ''}
       <div class="delivery-range">
         <label class="field">Start (seconds)<input name="start" type="number" min="0" step="any" placeholder="0" ${busy}></label>
         <label class="field">End (seconds)<input name="end" type="number" min="0" step="any"
-          placeholder="${(cut.duration_frames / cut.fps).toFixed(3)}" ${busy}></label>
-        <button type="button" class="secondary-btn" data-delivery-mark="start" ${busy}>Start at playhead</button>
-        <button type="button" class="secondary-btn" data-delivery-mark="end" ${busy}>End after playhead</button>
+          placeholder="${cut?.fps ? (cut.duration_frames / cut.fps).toFixed(3) : ''}" ${busy}></label>
+        ${cut?.shots?.length ? `<button type="button" class="secondary-btn" data-delivery-mark="start" ${busy}>Start at playhead</button>
+        <button type="button" class="secondary-btn" data-delivery-mark="end" ${busy}>End after playhead</button>` : ''}
       </div>
       <label class="field">Captions on video<select name="captions" ${busy}>
         <option value="burned">Captioned video</option>
@@ -739,8 +745,60 @@ function renderDelivery() {
     ${deliveries.length ? `<ul class="delivery-list">${deliveries.map(row => {
       const range = `${(row.start_frame / row.fps).toFixed(2)}–${(row.end_frame / row.fps).toFixed(2)}s`;
       return `<li><a href="/api/projects/${projectId}/delivery/${encodeURIComponent(row.id)}" download>Download package</a>
-        <span class="muted">Revision ${esc(row.revision)} · ${esc(range)} · ${esc(row.caption_mode)}</span></li>`;
+        <span class="muted">${row.cut_version?.name ? esc(row.cut_version.name) + ' · ' : ''}Revision ${esc(row.revision)} · ${esc(range)} · ${esc(row.caption_mode)}</span></li>`;
     }).join('')}</ul>` : ''}
+  </section>`;
+}
+
+function renderCutVersions() {
+  const rows = array(state.detail?.cut_versions);
+  const working = state.detail?.media?.available;
+  if (!working && !rows.length) return '';
+  const busy = isBusy() ? 'disabled' : '';
+  const base = `/api/projects/${encodeURIComponent(state.selectedId)}/cut-version/`;
+  const comparison = cutComparison?.projectId === state.selectedId ? cutComparison : null;
+  const right = rows.find(row => row.id === comparison?.right);
+  const left = right && (rows.find(row => row.id === comparison?.left && row.id !== right.id)
+    || (!working && rows.find(row => row.id !== right.id)));
+  const current = new URL(state.detail.media.current, window.location.href);
+  current.pathname += '-preview';
+  const player = (label, src, side) => `<figure><figcaption>${esc(label)}</figcaption>
+    <video data-compare-side="${side}" aria-label="${esc(label)}" playsinline preload="metadata"
+      src="${esc(src)}" ${side === 'right' ? 'muted' : ''}></video></figure>`;
+  const open = (id, text, action) => `<button type="button" class="secondary-btn"
+    data-cut-action="${action}" data-cut-id="${esc(id)}" ${action === 'restore' ? busy : ''}>${text}</button>`;
+  return `<section class="card timeline-card">
+    <div class="timeline-headline"><h3>Cut versions</h3></div>
+    ${working ? `<form class="shot-form" data-form="cut-version">
+      <label class="field">Version name<input name="name" maxlength="80" placeholder="e.g. Client cut" required ${busy}></label>
+      <button type="submit" class="secondary-btn" ${busy}>Save named cut</button>
+    </form>` : ''}
+    ${rows.length ? `<ul class="delivery-list cut-version-list">${rows.map(row =>
+      `<li><span><strong>${esc(row.name)}</strong> <span class="muted">· Rev ${esc(row.revision)}
+        ${Number.isFinite(row.duration) ? ' · ' + row.duration.toFixed(1) + 's' : ''}</span></span>
+        <div>${working || rows.length > 1 ? open(row.id, 'Compare', 'compare') : ''}
+          ${open(row.id, 'Open for editing', 'restore')}</div></li>`).join('')}</ul>` : ''}
+    ${right ? `<div id="cut-comparison" class="cut-comparison">
+      <div class="cut-compare-toolbar">
+        <label class="field">Compare against<select data-compare-reference>
+          ${working ? '<option value="">Working cut</option>' : ''}
+          ${rows.filter(row => row.id !== right.id).map(row => option(row.id, row.name, left?.id || '')).join('')}
+        </select></label>
+        <button type="button" class="secondary-btn" data-cut-action="close">Close comparison</button>
+      </div>
+      <div class="cut-comparison-grid">
+        ${player(left?.name || 'Working cut', left ? base + encodeURIComponent(left.id) : current.pathname + current.search, 'left')}
+        ${player(right.name, base + encodeURIComponent(right.id), 'right')}
+      </div>
+      <div class="cut-compare-toolbar">
+        <button type="button" class="primary-btn" data-compare-play disabled>Play both</button>
+        <label class="field">Shared playhead<input data-compare-seek type="range" min="0" max="0" value="0" step="0.01" disabled></label>
+        <label class="field">Listen to<select data-compare-listen>
+          <option value="left">Left</option><option value="right">Right</option><option value="none">Neither</option>
+        </select></label>
+      </div>
+      <p class="muted" data-compare-status role="status">Loading cuts…</p>
+    </div>` : ''}
   </section>`;
 }
 
@@ -761,6 +819,17 @@ function renderMediaBin() {
   </section>`;
 }
 
+function renderDeliveryRange() {
+  const form = document.querySelector('[data-form="delivery"]');
+  if (!form) return;
+  const selected = form.elements.version?.value;
+  const version = array(state.detail?.cut_versions).find(row => row.id === selected);
+  const cut = state.detail?.production;
+  const seconds = version ? version.duration : cut && cut.duration_frames / cut.fps;
+  form.elements.end.placeholder = Number.isFinite(seconds) ? seconds.toFixed(3) : '';
+  form.querySelectorAll('[data-delivery-mark]').forEach(button => { button.disabled = isBusy() || Boolean(version); });
+}
+
 function renderStudio() {
   const current = project();
   if (state.loadingDetail) return '<div class="loading-panel" role="status">Opening project…</div>';
@@ -771,7 +840,7 @@ function renderStudio() {
     ${state.detail?.media?.available ? `<a class="secondary-btn" href="${esc(state.detail.media.current)}" download="${esc(state.detail.media.download_name)}">Download cut</a>` : ''}
   </div></div>
     <div class="editor-grid"><section class="card conversation-panel"><header class="card-header"><h3>Conversation</h3><span class="conversation-model">${esc(current.model || current.provider)}</span></header><div id="conversation" class="conversation" aria-label="Edit conversation">${renderMessages()}</div>${renderComposer()}</section>
-    <div class="preview-column">${renderVideoCard()}${renderMediaBin()}${renderDelivery()}${renderProductionTimeline() || renderTimeline()}${renderProductionEditing()}${renderMediaSearch()}${renderTrace()}</div></div>`;
+    <div class="preview-column">${renderVideoCard()}${renderCutVersions()}${renderMediaBin()}${renderDelivery()}${renderProductionTimeline() || renderTimeline()}${renderProductionEditing()}${renderMediaSearch()}${renderTrace()}</div></div>`;
 }
 
 function renderProjects() {
@@ -855,6 +924,9 @@ function renderTaskStatus() {
   document.querySelectorAll('[data-history]').forEach((button) => {
     button.disabled = busy || !project()?.[button.dataset.history === 'undo' ? 'timeline_ops' : 'redo_count'];
   });
+  document.querySelectorAll('[data-cut-action="restore"], [data-form="cut-version"] :is(input,button)')
+    .forEach(control => { control.disabled = busy; });
+  renderDeliveryRange();
   updateMessages();
 }
 
@@ -898,6 +970,8 @@ function render() {
   if (!retainedModal) bindFileInputs();
   bindPrompt();
   bindWorkingVideo();
+  bindCutComparison();
+  renderDeliveryRange();
   bindLivePlayer();
   renderProductionStatus();
   const thread = document.getElementById('conversation');
@@ -958,6 +1032,69 @@ async function bindLivePlayer() {
   } catch (error) {
     if (root.isConnected) root.querySelector('[role="status"]').textContent = error.message;
   }
+}
+
+function bindCutComparison() {
+  const panel = document.getElementById('cut-comparison');
+  if (!panel) return;
+  const left = panel.querySelector('[data-compare-side="left"]');
+  const right = panel.querySelector('[data-compare-side="right"]');
+  const button = panel.querySelector('[data-compare-play]');
+  const scrub = panel.querySelector('[data-compare-seek]');
+  const listen = panel.querySelector('[data-compare-listen]');
+  const status = panel.querySelector('[data-compare-status]');
+  let duration = 0;
+  const pause = () => {
+    left.pause();
+    right.pause();
+    button.textContent = 'Play both';
+  };
+  const seek = time => {
+    const bounded = Math.max(0, Math.min(time, duration));
+    left.currentTime = bounded;
+    right.currentTime = bounded;
+    scrub.value = bounded;
+  };
+  const available = () => {
+    const value = Math.min(left.duration, right.duration);
+    if (!Number.isFinite(value) || value <= 0) return;
+    duration = value;
+    scrub.max = duration;
+    scrub.disabled = button.disabled = false;
+    status.textContent = `Shared playback range · ${duration.toFixed(2)}s`;
+  };
+  for (const clip of [left, right]) {
+    clip.addEventListener('loadedmetadata', available);
+    clip.addEventListener('ended', pause);
+    clip.addEventListener('error', () => {
+      pause();
+      button.disabled = scrub.disabled = true;
+      status.textContent = 'One cut could not be played. Open it in Studio to check the retained video.';
+    });
+  }
+  const sync = () => {
+    if (duration && left.currentTime >= duration - .01) pause();
+    else if (Math.abs(left.currentTime - right.currentTime) > .12) right.currentTime = left.currentTime;
+    scrub.value = Math.min(left.currentTime, duration);
+  };
+  left.addEventListener('timeupdate', sync);
+  scrub.addEventListener('input', () => seek(Number(scrub.value)));
+  listen.addEventListener('change', () => {
+    left.muted = listen.value !== 'left';
+    right.muted = listen.value !== 'right';
+  });
+  button.addEventListener('click', async () => {
+    if (!left.paused) return pause();
+    seek(left.currentTime >= duration - .02 ? 0 : left.currentTime);
+    try {
+      await Promise.all([left.play(), right.play()]);
+      button.textContent = 'Pause both';
+    } catch {
+      pause();
+      status.textContent = 'Playback did not start. Try playing both cuts again.';
+    }
+  });
+  available();
 }
 
 function bindWorkingVideo() {
@@ -1377,6 +1514,21 @@ async function refreshAll() {
 }
 
 document.addEventListener('click', (event) => {
+  const cut = event.target.closest('[data-cut-action]');
+  if (cut) {
+    const id = cut.dataset.cutId;
+    if (cut.dataset.cutAction === 'restore') {
+      if (document.querySelector('#vex-live-player [aria-label="Playhead"]:not([data-saved-playhead])')) {
+        showError('Review and save the live draft or undo its draft edits before opening another cut.');
+        return;
+      }
+      submitProductionEdit('cut-version', {action: 'restore', id, revision: project().revision});
+    } else {
+      cutComparison = cut.dataset.cutAction === 'close' ? null : {projectId: state.selectedId, right: id, left: ''};
+      render();
+    }
+    return;
+  }
   const mark = event.target.closest('[data-delivery-mark]');
   if (mark) {
     const cut = state.detail?.production;
@@ -1508,6 +1660,15 @@ document.addEventListener('input', (event) => {
 
 document.addEventListener('change', (event) => {
   const select = event.target;
+  if (select.matches('[data-compare-reference]')) {
+    cutComparison.left = select.value;
+    render();
+    return;
+  }
+  if (select.matches('[data-form="delivery"] select[name="version"]')) {
+    renderDeliveryRange();
+    return;
+  }
   if (!select.matches('[data-form="production-caption"] select[name="cue"]')) return;
   const cut = state.detail?.production;
   const cue = cut?.captions.find(item => item.id === select.value);
@@ -1530,10 +1691,15 @@ document.addEventListener('submit', (event) => {
   if (event.target.matches('[data-form="production"]')) sendProduction();
   if (event.target.matches('[data-form="shot-revision"]')) replaceShot(event.target);
   if (event.target.matches('[data-form="media-bin"]')) submitProductionEdit('media-bin', new FormData(event.target));
+  if (event.target.matches('[data-form="cut-version"]')) {
+    const form = new FormData(event.target);
+    submitProductionEdit('cut-version', {action: 'save', name: form.get('name'), revision: project().revision});
+  }
   if (event.target.matches('[data-form="delivery"]')) {
     const form = new FormData(event.target);
     submitProductionEdit('delivery', {
-      revision: state.detail.production.revision,
+      revision: project().revision,
+      version: form.get('version') || null,
       start: form.get('start') || null, end: form.get('end') || null, captions: form.get('captions'),
     });
   }
