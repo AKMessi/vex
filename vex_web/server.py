@@ -57,6 +57,7 @@ from vex_runtime.production_edits import (
     review_production, save_direction, subtitle_patch,
 )
 from vex_runtime.production_delivery import publish_delivery, read_delivery
+from vex_runtime.cut_versions import list_versions, load_version, preview_version, restore_version, save_version
 from vex_runtime.media_bin import EXTENSIONS as MEDIA_BIN_EXTENSIONS, import_bin_asset, list_bin, open_bin_asset
 from vex_web.task_store import StudioTaskStore
 from video_generation.production_captions import MAX_SUBTITLE_BYTES
@@ -592,7 +593,7 @@ def _recent_deliveries(state: ProjectState) -> list[dict]:
             if report["project_id"] != state.project_id:
                 continue
             results.append({key: report[key] for key in ("revision", "start_frame", "end_frame", "fps", "caption_mode")}
-                           | {"id": path.stem})
+                           | {"id": path.stem, "cut_version": report.get("cut_version")})
         except (ValueError, KeyError, OSError):
             continue
     return results
@@ -642,8 +643,10 @@ def _project_detail(state: ProjectState) -> dict[str, Any]:
     return {
         "deliveries": _recent_deliveries(state),
         "media_bin": list_bin(state),
+        "cut_versions": list_versions(state),
         "project": {
             "project_id": state.project_id,
+            "revision": state.revision,
             "short_id": state.project_id[:8],
             "project_name": state.project_name,
             "source_name": source_name,
@@ -1515,6 +1518,11 @@ class VexRequestHandler(BaseHTTPRequestHandler):
             _, asset = open_bin_asset(state, segments[4])
             self._send_file_range(asset)
             return
+        if len(segments) == 5 and segments[3] == "cut-version":
+            clip = preview_version(state, segments[4])
+            target = browser_preview(Path(state.working_dir), clip, prepare=self.command != "HEAD")
+            self._send_file_range(target)
+            return
         if len(segments) == 5 and segments[3] == "delivery":
             target = _delivery_path(state, segments[4])
             report = read_delivery(target)
@@ -1552,6 +1560,26 @@ class VexRequestHandler(BaseHTTPRequestHandler):
         if action == "production-live":
             self._send_json({"timeline": live_timeline(state, self._read_json())})
             return
+        if action == "cut-version":
+            payload = self._read_json()
+            command = payload.get("action")
+            if command not in ("save", "restore"):
+                raise ValueError("Choose save or restore for the cut.")
+            if type(payload.get("revision")) is not int or payload["revision"] != state.revision:
+                raise ValueError("The cut changed. Refresh the project before continuing.")
+
+            def named_cut(_task: WebTask) -> dict[str, Any]:
+                current = _project_state(state.project_id)
+                if current.revision != payload["revision"]:
+                    raise ValueError("The cut changed. Refresh the project before continuing.")
+                if command == "save":
+                    return {"success": True, "message": "Named cut saved.", "version": save_version(current, payload.get("name"))}
+                result = restore_version(current, payload.get("id"))
+                return {"success": True, "message": "Saved cut opened.", **result}
+
+            task = self.tasks.submit(state.project_id, action, "Working with saved cuts", named_cut)
+            self._send_json(self.tasks.snapshot(task.task_id) or task.to_dict(), 202)
+            return
         if action == "delivery":
             payload = self._read_json()
             if type(payload.get("revision")) is not int or payload["revision"] != state.revision:
@@ -1559,11 +1587,17 @@ class VexRequestHandler(BaseHTTPRequestHandler):
 
             def deliver(task: WebTask) -> dict[str, Any]:
                 current = _project_state(state.project_id)
+                if current.revision != payload["revision"]:
+                    raise ValueError("The cut changed. Refresh it before exporting.")
                 root = _delivery_root(current)
                 root.mkdir(exist_ok=True)
                 destination = root / f"{uuid.uuid4().hex}.zip"
-                report = publish_delivery(current, destination, payload, on_progress=lambda stage, progress:
-                                          self.tasks.production_progress(task, stage, progress))
+                card = None
+                if payload.get("version") is not None:
+                    card, current = load_version(current, payload["version"])
+                report = publish_delivery(current, destination, {**payload, "revision": current.revision},
+                                          on_progress=lambda stage, progress: self.tasks.production_progress(task, stage, progress),
+                                          **({"cut_version": card} if card is not None else {}))
                 return {"success": True, "message": "Delivery package ready.", "delivery": destination.stem,
                         "revision": report["revision"]}
 

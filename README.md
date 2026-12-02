@@ -847,6 +847,24 @@ vex place-media <asset-id> --project <project-id> --mode insert --at 8 --source-
 vex production-cut --project <project-id> --commit <preview-cut-id>
 ```
 
+### Keep alternate cuts in one project
+
+Save a named cut from **Cut versions** before making a shorter edit, trying a new
+direction, or sending a version for review. Compare two cuts side by side with
+one playhead and choose which audio to hear. Open a saved cut for editing to
+pick up where you left off. Vex saves an unnamed outgoing cut before switching.
+
+Choose an editable named cut in **Delivery** to export it while you keep editing the
+working cut. A project archive carries the named cuts, their edit histories,
+and the shared media bin.
+
+```bash
+vex cut-version --project <project-id> --save "Client cut"
+vex cut-version --project <project-id>
+vex cut-version --project <project-id> --restore "Client cut"
+vex deliver ./approved.zip --project <project-id> --version "Client cut"
+```
+
 ### Publish a cut
 
 Open **Delivery** in Studio to package your saved cut or a clip. Set start and

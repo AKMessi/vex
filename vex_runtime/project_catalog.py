@@ -87,6 +87,7 @@ def write_snapshot(
     legacy_path: Path,
     asset_record: dict[str, Any] | None = None,
     cache_entry: dict[str, Any] | None = None,
+    previous_cut: dict | None = None,
 ) -> int:
     """Commit one snapshot with compare-and-swap concurrency protection.
 
@@ -107,8 +108,8 @@ def write_snapshot(
                 "ORDER BY revision DESC LIMIT 1"
             ).fetchone()
             current = int(row["revision"]) if row else 0
-            if row is not None:
-                latest = _decode_revision(row, path)
+            latest = _decode_revision(row, path) if row is not None else None
+            if latest is not None:
                 if latest.get("project_id") != payload.get("project_id"):
                     raise ProjectCatalogError("Project catalog belongs to a different project.")
             imported = False
@@ -132,6 +133,10 @@ def write_snapshot(
                 )
             revision = current + 1
             committed = dict(payload, revision=revision)
+            if previous_cut is not None and latest is not None:
+                from vex_runtime.cut_versions import keep_previous
+
+                keep_previous(connection, previous_cut, latest)
             if asset_record is not None or cache_entry is not None:
                 from vex_runtime.media_index import ensure_media_tables, insert_media_record
 

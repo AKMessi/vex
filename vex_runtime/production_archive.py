@@ -12,14 +12,16 @@ from pathlib import Path
 
 from engine import probe_video
 from state import ProjectState
+from timeline import normalize_timeline
 from tools.path_security import resolve_existing_project_file
+from vex_runtime.cut_versions import archive_version_card, list_versions, load_version, restore_version_records
 from vex_runtime.edit_graph import EditGraph
 from vex_runtime.locking import exclusive_file_lock
 from vex_runtime.media_bin import list_bin, open_bin_asset, restore_bin, validate_bin_records
 from vex_runtime.production_bundle import DELIVERIES
 from vex_runtime.production_edits import open_timeline
 from vex_runtime.studio_projects import create_project
-from vex_visuals.evidence import file_digest
+from vex_visuals.evidence import file_digest, payload_digest
 from video_generation.production_timeline import audio_assets, picture_assets
 from video_generation.remotion_revisions import _project_asset, _read_object, _validate_timeline, _write
 from vex_runtime.production_references import open_reference, reference_path, references, validate_references
@@ -107,12 +109,15 @@ def _materialize_graph(raw: dict, directory: Path, *, copy_from: Path | None = N
     return EditGraph.from_mapping(graph).to_dict(), objects
 
 
-def export_history(state: ProjectState, destination: Path) -> Path:
+def _export_history(state: ProjectState, target: Path, objects: dict[Path, str]) -> dict:
     operations = [*state.timeline, *reversed(state.redo_stack)]
     if len(operations) >= MAX_CUTS:
         raise ValueError(f"An archive can store up to {MAX_CUTS} cuts.")
-    target = destination.expanduser().resolve()
-    target.mkdir(parents=True, exist_ok=False)
+    def add(path: Path) -> str:
+        if path not in objects:
+            objects[path] = _add_object(target, path)
+        return objects[path]
+
     cuts = []
     for index in range(len(operations) + 1):
         operation = operations[index - 1] if index else {}
@@ -124,7 +129,7 @@ def export_history(state: ProjectState, destination: Path) -> Path:
         if media.suffix.lower() not in VIDEO_SUFFIXES:
             raise ValueError(f"Cut {index + 1} has an unsupported video format.")
         snapshot = replace(state, timeline=operations[:index], working_file=str(media))
-        entry = {"video": _add_object(target, media), "suffix": media.suffix.lower(),
+        entry = {"video": add(media), "suffix": media.suffix.lower(),
                  "label": str(operation.get("description") or "Source")[:240]}
         try:
             source, timeline = open_timeline(snapshot)
@@ -132,12 +137,40 @@ def export_history(state: ProjectState, destination: Path) -> Path:
             source = None
         if source is not None:
             entry["timeline"] = timeline
-            entry["media"] = {name: _add_object(target, _project_asset(source / "public", name))
+            entry["media"] = {name: add(_project_asset(source / "public", name))
                               for name in sorted(_media_refs(timeline))}
         graph = state.edit_graph if active else state.artifacts.get("archived_graphs", {}).get(str(media))
         if source is None and graph and graph.get("provenance") == "source":
             entry["graph"] = _portable_graph(state, target, graph)
         cuts.append(entry)
+    return {"active": len(state.timeline), "direction": state.artifacts.get("production_direction"), "cuts": cuts}
+
+
+def export_history(state: ProjectState, destination: Path) -> Path:
+    requested = destination.expanduser().absolute()
+    target = requested.parent.resolve() / requested.name
+    target.parent.mkdir(parents=True, exist_ok=True)
+    with exclusive_file_lock(target.with_name(f".{target.name}.archive.lock")):
+        if target.exists() or target.is_symlink():
+            raise FileExistsError("The project archive destination already exists.")
+        with tempfile.TemporaryDirectory(prefix=".vex-archive-", dir=target.parent) as temporary:
+            stage = Path(temporary) / "project"
+            stage.mkdir()
+            _write_history_archive(state, stage)
+            stage.rename(target)
+    return target
+
+
+def _write_history_archive(state: ProjectState, target: Path) -> None:
+    objects: dict[Path, str] = {}
+    history = _export_history(state, target, objects)
+    versions = []
+    for row in list_versions(state):
+        _, version = load_version(state, row["id"], media=False)
+        saved = _export_history(version, target, objects)
+        if saved["cuts"][saved["active"]]["video"] != row["media_sha256"]:
+            raise ValueError(f"The video for saved cut {row['name']!r} changed before export.")
+        versions.append({**archive_version_card(row), "revision": row["revision"], **saved})
     attached = references(state)
     for row in attached:
         _add_object(target, open_reference(state, row["id"]))
@@ -146,11 +179,9 @@ def export_history(state: ProjectState, destination: Path) -> Path:
         _, path = open_bin_asset(state, asset["id"])
         if _add_object(target, path) != asset["sha256"]:
             raise ValueError("A prepared media bin asset changed before export.")
-    document = {"version": VERSION, "title": state.project_name, "active": len(state.timeline),
-                "direction": state.artifacts.get("production_direction"), "references": attached,
-                "media_bin": media_bin, "cuts": cuts}
+    document = {"version": VERSION, "title": state.project_name, "references": attached,
+                "media_bin": media_bin, "named_cuts": versions, **history}
     _write(target / "archive.json", document)
-    return target
 
 
 def _load_archive(root: Path) -> tuple[dict, set[str]]:
@@ -158,9 +189,7 @@ def _load_archive(root: Path) -> tuple[dict, set[str]]:
     if path.resolve(strict=True) != path or path.stat().st_size > 64 * 1024 * 1024:
         raise ValueError("The project archive manifest is unavailable.")
     metadata = _read_object(path)
-    cuts, active = metadata.get("cuts"), metadata.get("active")
-    if (metadata.get("version") != VERSION or not isinstance(cuts, list) or not 1 <= len(cuts) <= MAX_CUTS
-            or type(active) is not int or not 0 <= active < len(cuts)):
+    if metadata.get("version") != VERSION:
         raise ValueError("Unsupported project archive.")
     keys = set()
     for row in validate_references(metadata.get("references", [])):
@@ -169,6 +198,27 @@ def _load_archive(root: Path) -> tuple[dict, set[str]]:
     for asset in validate_bin_records(metadata.get("media_bin", [])):
         _object_path(root, asset["sha256"])
         keys.add(asset["sha256"])
+    _validate_history(root, metadata, keys)
+    versions = metadata.get("named_cuts", [])
+    if not isinstance(versions, list):
+        raise ValueError("Invalid archived cut inventory.")
+    ids, names = set(), set()
+    for row in versions:
+        card = archive_version_card(row)
+        name = card["name"].casefold()
+        if (card["id"] in ids or name in names or type(row.get("revision")) is not int or row["revision"] < 1):
+            raise ValueError("Invalid or duplicate saved cut in archive.")
+        ids.add(card["id"])
+        names.add(name)
+        _validate_history(root, row, keys)
+    return metadata, keys
+
+
+def _validate_history(root: Path, history: dict, keys: set[str]) -> None:
+    cuts, active = history.get("cuts"), history.get("active")
+    if (not isinstance(cuts, list) or not 1 <= len(cuts) <= MAX_CUTS
+            or type(active) is not int or not 0 <= active < len(cuts)):
+        raise ValueError("Invalid archived edit history.")
     for cut in cuts:
         if not isinstance(cut, dict) or not isinstance(cut.get("suffix"), str) or cut["suffix"] not in VIDEO_SUFFIXES:
             raise ValueError("An archived cut has an invalid format.")
@@ -194,7 +244,6 @@ def _load_archive(root: Path) -> tuple[dict, set[str]]:
         for key in (cut.get("video"), *refs.values()):
             _object_path(root, key)
             keys.add(key)
-    return metadata, keys
 
 
 def relink_archive(root: Path, directory: Path) -> dict:
@@ -252,6 +301,66 @@ def relink_project_source(state: ProjectState, relocated: Path) -> Path:
     return candidate
 
 
+def _restore_history(state: ProjectState, history: dict, cache: Path, cut_root: Path) -> None:
+    videos = []
+    graphs = {}
+    operations = []
+    for index, cut in enumerate(history["cuts"]):
+        folder = Path(tempfile.mkdtemp(prefix="remotion-", dir=cut_root))
+        output = folder / f"final{cut['suffix']}"
+        try:
+            os.link(cache / cut["video"], output)
+        except OSError:
+            shutil.copyfile(cache / cut["video"], output)
+        report = folder / "revision.json"
+        seal = {"output_sha256": cut["video"]}
+        manifest = {"version": "vex-remotion-revision-v1", "status": "verified", "output": output.name, "receipt": seal}
+        if "timeline" in cut:
+            props = {"timeline": cut["timeline"]}
+            _write(folder / "input_props.json", props)
+            seal["timeline_sha256"] = payload_digest(props)
+            manifest["asset_sha256"] = cut["media"]
+            _write(folder / "render_request.json", {"render_mode": "video", "video_quality": "standard",
+                                                    "video_format": output.suffix[1:]})
+            for name, key in cut["media"].items():
+                destination = folder / "public" / name
+                destination.parent.mkdir(exist_ok=True)
+                try:
+                    os.link(cache / key, destination)
+                except OSError:
+                    shutil.copyfile(cache / key, destination)
+            if index == 0:
+                state.artifacts["generated_source"] = {"manifest_path": str(report)}
+        _write(report, manifest)
+        if "graph" in cut:
+            graph, _ = _materialize_graph(cut["graph"], cache, copy_from=cache)
+            graphs[str(output)] = graph
+        if index:
+            operations.append({"op": "edit_production" if "timeline" in cut else "archived_checkpoint",
+                               "params": {"cut": folder.name}, "previous_file": str(videos[-1]),
+                               "result_file": str(output), "description": str(cut.get("label", ""))[:240]})
+        videos.append(output)
+    active = history["active"]
+    operations = normalize_timeline(operations)
+    state.source_files = [str(videos[0])]
+    state.timeline = operations[:active]
+    state.redo_stack = list(reversed(operations[active:]))
+    state.working_file = str(videos[active])
+    state.metadata = probe_video(state.working_file)
+    if graphs:
+        state.artifacts["archived_graphs"] = graphs
+    state.edit_graph = graphs.get(state.working_file) or EditGraph.from_source(state.working_file, duration=state.metadata["duration_sec"],
+                                             fps=state.metadata["fps_ratio"] or state.metadata["fps"],
+                                             provenance="rendered_anchor").to_dict()
+    direction = history.get("direction")
+    if (isinstance(direction, dict) and isinstance(direction.get("notes"), str)
+            and isinstance(direction.get("locked_shots"), list)):
+        state.artifacts["production_direction"] = {
+            "notes": direction["notes"][:3000],
+            "locked_shots": [item for item in direction["locked_shots"][:200] if isinstance(item, str)],
+        }
+
+
 def open_history(root: Path, provider: str, model: str) -> ProjectState:
     root = root.resolve(strict=True)
     archive, keys = _load_archive(root)
@@ -269,61 +378,19 @@ def open_history(root: Path, provider: str, model: str) -> ProjectState:
         restore_bin(state, archive.get("media_bin", []), cache)
         cut_root = workspace / "production_cuts"
         cut_root.mkdir()
-        videos = []
-        graphs = {}
-        operations = []
-        for index, cut in enumerate(archive["cuts"]):
-            folder = Path(tempfile.mkdtemp(prefix="remotion-", dir=cut_root))
-            output = folder / f"final{cut['suffix']}"
-            shutil.copyfile(cache / cut["video"], output)
-            report = folder / "revision.json"
-            _write(report, {"version": "vex-remotion-revision-v1", "status": "verified",
-                            "output": output.name, "receipt": {"output_sha256": cut["video"]}})
-            if "timeline" in cut:
-                _write(folder / "input_props.json", {"timeline": cut["timeline"]})
-                _write(folder / "render_request.json", {"render_mode": "video", "video_quality": "standard",
-                                                        "video_format": output.suffix[1:]})
-                for name, key in cut["media"].items():
-                    destination = folder / "public" / name
-                    destination.parent.mkdir(exist_ok=True)
-                    try:
-                        os.link(cache / key, destination)
-                    except OSError:
-                        shutil.copyfile(cache / key, destination)
-                if index == 0:
-                    state.artifacts["generated_source"] = {"manifest_path": str(report)}
-            if "graph" in cut:
-                graph, _ = _materialize_graph(cut["graph"], cache, copy_from=cache)
-                graphs[str(output)] = graph
-            if index:
-                operations.append({"op": "edit_production" if "timeline" in cut else "archived_checkpoint",
-                                   "params": {"cut": folder.name}, "previous_file": str(videos[-1]),
-                                   "result_file": str(output), "description": str(cut.get("label", ""))[:240]})
-            videos.append(output)
-        active = archive["active"]
-        state.source_files = [str(videos[0])]
-        state.timeline = operations[:active]
-        state.redo_stack = list(reversed(operations[active:]))
-        state.working_file = str(videos[active])
-        state.metadata = probe_video(state.working_file)
-        if graphs:
-            state.artifacts["archived_graphs"] = graphs
-        state.edit_graph = graphs.get(state.working_file) or EditGraph.from_source(state.working_file, duration=state.metadata["duration_sec"],
-                                                 fps=state.metadata["fps_ratio"] or state.metadata["fps"],
-                                                 provenance="rendered_anchor").to_dict()
-        direction = archive.get("direction")
+        _restore_history(state, archive, cache, cut_root)
         attached = validate_references(archive.get("references", []))
         for row in attached:
             identity = row["id"]
             _copy_verified(cache / identity, reference_path(workspace, identity), identity)
         if attached:
             state.artifacts["production_references"] = attached
-        if (isinstance(direction, dict) and isinstance(direction.get("notes"), str)
-                and isinstance(direction.get("locked_shots"), list)):
-            state.artifacts["production_direction"] = {
-                "notes": direction["notes"][:3000],
-                "locked_shots": [item for item in direction["locked_shots"][:200] if isinstance(item, str)],
-            }
+        named = []
+        for entry in archive.get("named_cuts", []):
+            saved = replace(state, artifacts={}, revision=entry["revision"])
+            _restore_history(saved, entry, cache, cut_root)
+            named.append((entry, saved))
+        restore_version_records(state, named)
 
     first = archive["cuts"][0]
     title = str(archive.get("title") or "Restored project")[:120]
