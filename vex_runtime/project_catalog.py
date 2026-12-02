@@ -88,6 +88,7 @@ def write_snapshot(
     asset_record: dict[str, Any] | None = None,
     cache_entry: dict[str, Any] | None = None,
     previous_cut: dict | None = None,
+    saved_draft: dict | None = None,
 ) -> int:
     """Commit one snapshot with compare-and-swap concurrency protection.
 
@@ -137,6 +138,10 @@ def write_snapshot(
                 from vex_runtime.cut_versions import keep_previous
 
                 keep_previous(connection, previous_cut, latest)
+            if saved_draft is not None:
+                from vex_runtime.production_drafts import consume_draft
+
+                consume_draft(connection, saved_draft)
             if asset_record is not None or cache_entry is not None:
                 from vex_runtime.media_index import ensure_media_tables, insert_media_record
 

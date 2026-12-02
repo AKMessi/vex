@@ -78,17 +78,11 @@ def live_timeline(state: ProjectState, patch: dict | None = None) -> dict:
     if patch is None:
         _, timeline = open_timeline(state)
     else:
-        from vex_runtime.production_edits import _patch
+        from vex_runtime.production_drafts import live_edit_timeline
 
-        operations = patch.get("operations")
-        allowed = {"caption", "canvas", "music_gain", "voice_gain", "split", "reorder", "trim", "remove_range",
-                   "audio_track_gain", "audio_track_remove", "overlay_remove", "place_media"}
-        if not isinstance(operations, list) or any(
-            not isinstance(item, dict) or not isinstance(item.get("op"), str) or item["op"] not in allowed
-            for item in operations
-        ):
-            raise ValueError("This change needs a rendered preview.")
-        _, _, timeline, _ = _patch(state, patch, verify_assets=False)
+        if type(patch.get("revision")) is not int or patch["revision"] != state.revision:
+            raise ValueError("The project changed. Inspect the current cut and create a new proposal.")
+        timeline = live_edit_timeline(state, patch.get("operations"))
     return {**timeline, "captions": [{**cue, "id": cue_id(cue)} for cue in timeline["captions"]]}
 
 

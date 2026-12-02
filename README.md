@@ -865,6 +865,23 @@ vex cut-version --project <project-id> --restore "Client cut"
 vex deliver ./approved.zip --project <project-id> --version "Client cut"
 ```
 
+### Resume a draft and add chapters
+
+Live timeline edits are saved as a draft after each successful change. Reopen
+the live timeline after a reload to continue, or choose **Open draft** in
+**Saved drafts** to return to the cut it was based on. Select **Review and
+save** to turn those edits into a verified revision.
+
+Open **Chapters** on the live timeline to name the current playhead position.
+Click a chapter to jump to it, and use the same controls to rename or remove
+it. Saved chapter markers become a WebVTT chapter track in delivery packages.
+
+```bash
+vex draft --project <project-id>
+vex draft --project <project-id> --reopen <draft-id>
+vex draft --project <project-id> --review
+```
+
 ### Publish a cut
 
 Open **Delivery** in Studio to package your saved cut or a clip. Set start and

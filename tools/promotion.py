@@ -29,6 +29,7 @@ def promote_working_file(
     asset_role: str = "timeline_result",
     asset_source: str = "",
     asset_metadata: Mapping[str, Any] | None = None,
+    saved_draft: dict | None = None,
 ) -> PromotionResult:
     resolved_output = Path(output_path).expanduser().resolve(strict=True)
     if not resolved_output.is_file():
@@ -82,7 +83,8 @@ def promote_working_file(
         state.edit_graph = next_graph.to_dict() if next_graph is not None else {}
         state.timeline.append(promoted_operation)
         state.redo_stack.clear()
-        state.save(asset_record=asset.to_dict(), cache_entry=cache_entry.to_dict())
+        state.save(asset_record=asset.to_dict(), cache_entry=cache_entry.to_dict(),
+                   **({"saved_draft": saved_draft} if saved_draft is not None else {}))
     except Exception:
         state.restore_snapshot(snapshot, persist=False)
         raise
