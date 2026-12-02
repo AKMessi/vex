@@ -68,6 +68,45 @@ function MediaPlacement({assets, assetBase, playhead, fps, busy, add, pause}) {
   </details>;
 }
 
+function ClipMix({clip, track, voiceGain, fps, busy, apply}) {
+  const at = `${clip.start_frame}/${fps}`;
+  const seconds = clip.duration_frames / fps;
+  const gain = track?.gain ?? voiceGain ?? 1;
+  const submit = event => {
+    event.preventDefault();
+    const data = new FormData(event.currentTarget);
+    const fadeIn = data.get('fade_in');
+    const fadeOut = data.get('fade_out');
+    const next = {op: 'audio_clip_mix', track: track?.id ?? null, at, gain: Number(data.get('gain')) / 100};
+    if (fadeIn) next.fade_in = fadeIn;
+    if (fadeOut) next.fade_out = fadeOut;
+    apply(next);
+  };
+  return <div className="live-clip-mix">
+    <h4>{track?.name || 'Voice'} · {timeLabel(clip.start_frame, fps)}</h4>
+    <form className="shot-form" onSubmit={submit}>
+      <div className="delivery-range">
+        <label className="field">Clip volume (%)<input name="gain" type="number" min="0" max="100" step="any"
+          defaultValue={(clip.gain ?? 1) * 100} required disabled={busy} /></label>
+        <label className="field">Fade in (seconds)<input name="fade_in" type="number" min="0" max={seconds} step="any"
+          placeholder={String((clip.fade_in_frames ?? 0) / fps)} disabled={busy} /></label>
+        <label className="field">Fade out (seconds)<input name="fade_out" type="number" min="0" max={seconds} step="any"
+          placeholder={String((clip.fade_out_frames ?? 0) / fps)} disabled={busy} /></label>
+      </div>
+      <button className="secondary-btn" type="submit" disabled={busy}>Apply clip mix</button>
+    </form>
+    <form className="shot-form" onSubmit={event => {
+      event.preventDefault();
+      const value = Number(new FormData(event.currentTarget).get('level')) / 100;
+      apply(track ? {op: 'audio_track_gain', id: track.id, gain: value} : {op: 'voice_gain', gain: value});
+    }}>
+      <label className="field">Track volume (%)<input name="level" type="number" min="0" max="100" step="any"
+        defaultValue={gain * 100} required disabled={busy} /></label>
+      <button className="secondary-btn" type="submit" disabled={busy}>Apply track volume</button>
+    </form>
+  </div>;
+}
+
 function Timeline({initial, assetBase, plan, reload, preview, mediaBin}) {
   const player = useRef(null);
   const active = useRef(true);
@@ -76,6 +115,7 @@ function Timeline({initial, assetBase, plan, reload, preview, mediaBin}) {
   const {timeline, operations} = draft;
   const [playhead, setPlayhead] = useState(0);
   const [selection, setSelection] = useState(null);
+  const [mixSelection, setMixSelection] = useState(null);
   const [chapter, setChapter] = useState('');
   const [error, setError] = useState(initial.error);
   const [busy, setBusy] = useState(false);
@@ -129,6 +169,9 @@ function Timeline({initial, assetBase, plan, reload, preview, mediaBin}) {
   const index = timeline.scenes.indexOf(selected);
   const full = [{start_frame: 0, duration_frames: timeline.duration_frames}];
   const voice = timeline.audio.voice_clips || (timeline.audio.narration ? full : []);
+  const mixTrack = timeline.audio.tracks?.find(track => track.id === mixSelection?.track);
+  const mixClip = mixSelection && (mixSelection.track === null ? voice : mixTrack?.clips)
+    ?.find(clip => clip.start_frame === mixSelection.start);
   const frame = Math.min(playhead, timeline.duration_frames - 1);
   const marker = timeline.markers?.find(row => row.start_frame === frame);
   const waveUrl = (src) => assetBase.replace(/production-asset\/$/, 'production-waveform/') + encodeURIComponent(src);
@@ -139,10 +182,14 @@ function Timeline({initial, assetBase, plan, reload, preview, mediaBin}) {
   const lane = (label, elements) => <div className="live-lane"><span>{label}</span><div className="live-track">
     {elements}
   </div></div>;
-  const audioLane = (name, clips, source) => lane(name, clips.map((clip) => {
+  const audioLane = (name, clips, source, track) => lane(name, clips.map((clip) => {
     const path = clip.src || source;
     return <button type="button" key={clip.start_frame} className="live-segment sound" style={block(clip)}
-      onClick={() => seek(clip.start_frame)} title={name} aria-label={`${name} at ${timeLabel(clip.start_frame, timeline.fps)}`}>
+      aria-pressed={track === undefined ? undefined : mixSelection?.track === track && mixSelection?.start === clip.start_frame}
+      onClick={() => {
+        seek(clip.start_frame);
+        if (track !== undefined) setMixSelection({track, start: clip.start_frame});
+      }} title={name} aria-label={`${name} at ${timeLabel(clip.start_frame, timeline.fps)}`}>
       {path && <img alt="" loading="lazy" src={waveUrl(path)} />}
     </button>;
   }));
@@ -171,10 +218,10 @@ function Timeline({initial, assetBase, plan, reload, preview, mediaBin}) {
       onClick={() => { setSelection(shot.id); seek(shot.start_frame); }} title={shot.label || shot.producer || 'Shot'}>
       <span>{number + 1}</span>
     </button>))}
-    {audioLane('Voice', voice, timeline.audio.narration)}
+    {audioLane('Voice', voice, timeline.audio.narration, null)}
     {audioLane('Music', timeline.audio.music ? full : [], timeline.audio.music)}
     {(timeline.audio.tracks || []).map(track => <div key={track.id}>
-      {audioLane(track.name, track.clips)}
+      {audioLane(track.name, track.clips, undefined, track.id)}
       <button type="button" className="secondary-btn" disabled={busy || !track.clips.length}
         onClick={() => add({op: 'audio_track_gain', id: track.id, gain: track.gain === 0 ? 1 : 0})}>
         {track.gain === 0 ? `Restore ${track.name}` : `Mute ${track.name}`}
@@ -182,6 +229,8 @@ function Timeline({initial, assetBase, plan, reload, preview, mediaBin}) {
       <button type="button" className="secondary-btn" disabled={busy}
         onClick={() => add({op: 'audio_track_remove', id: track.id})}>Remove {track.name}</button>
     </div>)}
+    {mixClip && <ClipMix key={`${mixSelection.track}:${mixClip.start_frame}:${draft.token}`} clip={mixClip} track={mixTrack}
+      voiceGain={timeline.audio.voice_gain} fps={timeline.fps} busy={busy} apply={add} />}
     {[...new Set((timeline.overlays || []).map(clip => clip.track))].map(track => <React.Fragment key={track}>
       {lane(`Overlay ${track}`, timeline.overlays.filter(clip => clip.track === track).map(clip => <button key={clip.id}
         type="button" className="live-segment picture" aria-pressed={selection === clip.id} style={block(clip)}

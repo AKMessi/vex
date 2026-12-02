@@ -275,6 +275,89 @@ def _attach_rendering(delivery: dict, rendering: dict) -> dict:
     return {**evidence, "receipt_sha256": payload_digest(evidence)}
 
 
+def _audio_revision_source(source: Path, job: Path) -> tuple[Path, str]:
+    from video_generation.production_timeline import audio_assets, picture_assets
+
+    before, after = (_read(root / "input_props.json") for root in (source, job))
+    timeline_sha = payload_digest(before)
+    original, revised = before["timeline"], after["timeline"]
+    if original["audio"] == revised["audio"] or not audio_assets(revised):
+        raise ValueError("The revision has no updated mix to render.")
+    for props in (before, after):
+        props["timeline"] = {key: value for key, value in props["timeline"].items() if key not in {"audio", "markers"}}
+    source_quality, job_quality = (_read(root / "render_request.json")["video_quality"] for root in (source, job))
+    if before != after or source_quality != job_quality:
+        raise ValueError("Picture settings changed with the audio mix.")
+    manifest = source / "revision.json"
+    if manifest.is_file():
+        report = _read(manifest)
+        if report.get("status") != "verified":
+            raise ValueError("The source picture has no verified render.")
+        receipt = report["receipt"]
+        checksums = report.get("asset_sha256", {})
+    else:
+        record = _read(source / RECEIPT_NAME)
+        signature = record.pop("sha256", "")
+        if record.get("version") != 1 or signature != payload_digest(record):
+            raise ValueError("The previous delivery receipt is invalid.")
+        receipt = record["delivery"]
+        checksums = record["dependencies"]["assets"]
+    output = _local_file(source, "final.mp4")
+    if (receipt.get("passed", True) is not True or receipt["timeline_sha256"] != timeline_sha
+            or receipt["output_sha256"] != file_digest(output)
+            or not _matches_clock(probe_video(str(output)), original, original["duration_frames"])):
+        raise ValueError("The verified picture changed or has a different frame clock.")
+    if any(checksums.get(name) != file_digest(_local_file(job, f"public/{name}")) for name in picture_assets(revised)):
+        raise ValueError("A picture asset changed with the audio mix.")
+    return output, receipt["output_sha256"]
+
+
+def _render_audio_revision(source: Path, job: Path, *, workers: str, auto_install_runtime: bool):
+    from video_generation.production_audio import delivery_audio_window, packet_hash
+    from video_generation.remotion_delivery import check_remotion_delivery
+
+    output_source, source_sha = _audio_revision_source(source, job)
+    settings_path = job / "render_request.json"
+    settings = settings_path.read_bytes()
+    try:
+        _write(settings_path, {**json.loads(settings), "render_mode": "audio"})
+        audio = run_remotion_job(job, workers=workers, auto_install_runtime=auto_install_runtime, name="remotion_audio_mix")
+    finally:
+        settings_path.write_bytes(settings)
+    mix = job / "mix.wav"
+    if audio.returncode or not mix.is_file():
+        raise RuntimeError(f"Audio mixing failed. See {audio.log_path}")
+    timeline_path = job / "input_props.json"
+    timeline = _read(timeline_path)["timeline"]
+    frames, fps = timeline["duration_frames"], timeline["fps"]
+    mix_info = probe_video(str(mix))
+    if not mix_info["has_audio"] or abs(mix_info["duration_sec"] - frames / fps) > .024:
+        raise ValueError("The audio mix did not retain the cut duration.")
+    output = job / "final.mp4"
+    command = [config.FFMPEG_PATH, "-hide_banner", "-nostdin", "-v", "error", "-i", str(output_source),
+               "-i", str(mix), "-map", "0:v:0", "-map", "1:a:0", "-c:v", "copy", "-c:a", "aac", "-b:a", "192k",
+               "-af", delivery_audio_window(0, frames, fps), "-movflags", "+faststart",
+               "-y", str(output)]
+    mux = _run_logged(command, cwd=job, name="remotion_mux_audio", log_path=job / "remotion_mux_audio.log",
+                      timeout=_ffmpeg_render_timeout_sec())
+    if mux.returncode or file_digest(output_source) != source_sha:
+        raise ValueError("The mux did not preserve the verified picture.")
+    picture_hash = packet_hash(output_source, "0:v:0")
+    if picture_hash != packet_hash(output, "0:v:0"):
+        raise ValueError("The mux did not preserve the verified picture.")
+    metadata = probe_video(str(output))
+    delivery = check_remotion_delivery(timeline_path, output, metadata, reusable=False)
+    if (not delivery["passed"] or not _matches_clock(metadata, timeline, frames)
+            or abs((metadata.get("audio_duration_sec") or 0) - frames / fps) > .024):
+        raise ValueError("The mixed delivery failed verification.")
+    rendering = {"mode": "audio_only", "rendered_frames": 0,
+                 "reused_frames": timeline["duration_frames"], "audio_copied": False,
+                 "picture_packet_sha256": picture_hash}
+    delivery = _attach_rendering(delivery, rendering)
+    record_delivery(timeline_path, output, delivery)
+    return output, metadata, [audio, mux], delivery, rendering
+
+
 def render_revision_delivery(
     source: Path, job: Path, *,
     output_format: str, workers: str = "", auto_install_runtime: bool = True, full_render: bool = False,
@@ -288,6 +371,15 @@ def render_revision_delivery(
     commands = []
     reason = "full_render_requested" if full_render else "format_requires_full_render"
     if output_format == "mp4" and not full_render:
+        try:
+            return _render_audio_revision(source, job, workers=workers, auto_install_runtime=auto_install_runtime)
+        except (OSError, ValueError, KeyError, TypeError, RuntimeError, VideoEngineError) as exc:
+            LOGGER.debug("Audio-only render unavailable for %s: %s", job, exc)
+        finally:
+            try:
+                (job / "mix.wav").unlink(missing_ok=True)
+            except OSError:
+                LOGGER.debug("Could not remove the temporary audio mix in %s", job, exc_info=True)
         try:
             plan = _plan_reuse(source, job)
             settings = settings_path.read_bytes()

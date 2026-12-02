@@ -192,7 +192,7 @@ def _preview_frames(timeline: dict, operations: list[dict]) -> tuple[int, ...]:
             for index in range(count):
                 cue = cues[index * (len(cues) - 1) // max(1, count - 1)]
                 frames.add(cue["start_frame"] + cue["duration_frames"] // 2)
-        if operation["op"] in {"place_media", "marker_set", "marker_remove"}:
+        if operation["op"] in {"place_media", "marker_set", "marker_remove", "audio_clip_mix"}:
             from video_generation.production_timeline import _frame
 
             start = _frame(operation["at"], timeline["fps"])
@@ -431,7 +431,8 @@ def deliver_production(state: ProjectState, source: Path, edits: list[dict], rep
         if any(expected[key] != delivery[key] for key in verified_inputs):
             raise ValueError("The render inputs changed since preview. Review a new preview.")
     audio = None
-    if any(edit["op"] in {"trim", "remove_range", "reorder", "narration", "music_gain", "voice_gain", "audio_track_gain"} for edit in edits):
+    if any(edit["op"] in {"trim", "remove_range", "reorder", "narration", "music_gain", "voice_gain",
+                          "audio_track_gain", "audio_clip_mix"} for edit in edits):
         from subprocess import SubprocessError
         from video_generation.production_audio import measure_audio
 

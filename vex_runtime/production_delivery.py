@@ -15,6 +15,9 @@ from state import ProjectState
 from vex_runtime.edit_graph import rational
 from vex_runtime.production_edits import verified_composition
 from vex_visuals.evidence import file_digest, payload_digest
+from video_generation.production_audio import (
+    MASTERING_TARGETS, SAMPLE_RATE, delivery_audio_window, master_delivery_audio, packet_hash,
+)
 from video_generation.production_captions import serialize_captions
 from video_generation.production_timeline import _frame, apply_timeline_edits
 from video_generation.remotion_revisions import _read_object, _validate_timeline, revise_remotion_project
@@ -46,11 +49,12 @@ def _compatible_video(metadata: dict) -> bool:
 
 
 def _write_video(picture: Path, sound: Path, picture_info: dict, sound_info: dict, output: Path, *,
-                 start: int, end: int, fps: int, total_frames: int) -> str:
+                 start: int, end: int, fps: int, total_frames: int, mastered: Path | None = None) -> str:
     full = start == 0 and end == total_frames
     copy_picture = full and _compatible_video(picture_info)
     has_sound = sound_info["has_audio"]
-    copy_sound = full and (not has_sound or sound_info["audio_codec"] == "aac")
+    copy_sound = mastered is not None or (full and (not has_sound or sound_info["audio_codec"] == "aac"))
+    sound = mastered or sound
     separate_sound = has_sound and picture != sound
     command = [config.FFMPEG_PATH, "-hide_banner", "-loglevel", "error", "-nostdin", "-xerror", "-i", str(picture)]
     if separate_sound:
@@ -68,9 +72,8 @@ def _write_video(picture: Path, sound: Path, picture_info: dict, sound_info: dic
         if copy_sound:
             command.extend(["-c:a", "copy"])
         else:
-            first, last = (round(frame * 48_000 / fps) for frame in (start, end))
             command.extend([
-                "-af", f"aresample=48000:async=1:first_pts=0,apad,atrim=start_sample={first}:end_sample={last},asetpts=PTS-STARTPTS",
+                "-af", delivery_audio_window(start, end, fps),
                 "-c:a", "aac", "-b:a", "192k",
             ])
     _run_command([*command, "-movflags", "+faststart", str(output)], "Delivery video could not be exported")
@@ -141,6 +144,9 @@ def publish_delivery(state: ProjectState, destination: Path, request: Mapping, *
     mode = request.get("captions", "burned")
     if mode not in ("burned", "clean", "both"):
         raise ValueError("Choose burned, clean, or both for the video captions.")
+    profile = request.get("audio_profile", "original")
+    if not isinstance(profile, str) or (profile != "original" and profile not in MASTERING_TARGETS):
+        raise ValueError("Choose original, web, or broadcast audio.")
     destination = destination.expanduser().absolute()
     if destination.suffix.lower() != ".zip":
         raise ValueError("Choose a .zip destination for the delivery package.")
@@ -170,6 +176,17 @@ def publish_delivery(state: ProjectState, destination: Path, request: Mapping, *
         folder = Path(temporary)
         sidecars, caption_count = _sidecars(folder, timeline, start, end)
         files = {path.name: path for path in sidecars}
+        mastered, mastering = None, None
+        if profile != "original":
+            if master_info["has_audio"]:
+                if on_progress:
+                    on_progress("Measuring and mastering the selected audio", 0.16)
+                mastered = master_delivery_audio(
+                    master, folder, profile=profile, start=offset + start, end=offset + end, fps=fps,
+                )
+                mastering = mastered.report
+            else:
+                mastering = {"profile": profile, "status": "no_audio"}
         clean, clean_info = master, master_info
         if mode != "burned" and caption_count:
             if on_progress:
@@ -193,20 +210,32 @@ def publish_delivery(state: ProjectState, destination: Path, request: Mapping, *
                     if mode == "both" and caption_count else
                     [("cut.mp4", master, master_info) if mode == "burned" else ("cut.mp4", clean, clean_info)])
         for filename, picture, picture_info in variants:
-            if (picture == master and master.suffix.lower() == ".mp4" and offset + start == 0
+            if (mastered is None and picture == master and master.suffix.lower() == ".mp4" and offset + start == 0
                     and offset + end == base["duration_frames"] and _compatible_video(master_info)
                     and (not master_info["has_audio"] or master_info["audio_codec"] == "aac")):
                 output, info, method = master, master_info, "copied"
             else:
                 output = folder / filename
                 method = _write_video(picture, master, picture_info, master_info, output, start=offset + start,
-                                      end=offset + end, fps=fps, total_frames=base["duration_frames"])
+                                      end=offset + end, fps=fps, total_frames=base["duration_frames"],
+                                      **({"mastered": mastered.path} if mastered else {}))
                 info = probe_video(str(output))
             _require_clock(info, timeline, end - start)
             if (not _compatible_video(info) or info["video_frame_count"] != end - start
                     or info["has_audio"] != master_info["has_audio"] or (info["has_audio"] and info["audio_codec"] != "aac")):
                 raise ValueError("The delivery video failed its codec, frame count, or audio checks.")
-            videos.append({"file": filename, "method": method, "audio": info["has_audio"]})
+            if mastered and (
+                packet_hash(output, "0:a:0") != mastered.report["packet_sha256"]
+                or abs((info.get("audio_duration_sec") or 0) - mastered.report["selected_samples"] / SAMPLE_RATE) > .024
+            ):
+                raise ValueError("The video did not retain the verified delivery audio.")
+            video = {"file": filename, "method": method, "audio": info["has_audio"]}
+            if mastered and method == "remuxed":
+                digest = packet_hash(picture, "0:v:0")
+                if packet_hash(output, "0:v:0") != digest:
+                    raise ValueError("The mastered delivery changed the copied picture.")
+                video["picture_packet_sha256"] = digest
+            videos.append(video)
             files[filename] = output
         if on_progress:
             on_progress("Packaging the verified delivery", 0.90)
@@ -218,6 +247,8 @@ def publish_delivery(state: ProjectState, destination: Path, request: Mapping, *
         }
         if cut_version:
             report["cut_version"] = {key: cut_version[key] for key in ("id", "name")}
+        if mastering is not None:
+            report["audio_mastering"] = mastering
         archive = folder / "delivery.zip"
         with ZipFile(archive, "w") as bundle:
             report["files"] = {name: _package_file(bundle, name, path) for name, path in files.items()}

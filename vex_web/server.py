@@ -594,7 +594,8 @@ def _recent_deliveries(state: ProjectState) -> list[dict]:
             if report["project_id"] != state.project_id:
                 continue
             results.append({key: report[key] for key in ("revision", "start_frame", "end_frame", "fps", "caption_mode")}
-                           | {"id": path.stem, "cut_version": report.get("cut_version")})
+                           | {"id": path.stem, "cut_version": report.get("cut_version"),
+                              "audio_mastering": report.get("audio_mastering")})
         except (ValueError, KeyError, OSError):
             continue
     return results

@@ -882,6 +882,24 @@ vex draft --project <project-id> --reopen <draft-id>
 vex draft --project <project-id> --review
 ```
 
+### Mix and master audio
+
+Click a waveform clip on the **Live timeline** to edit clip volume, track
+volume, and fades. Listen to the saved draft and use **Review and save** when
+it sounds right. If the picture is unchanged and has a verified H.264 master,
+Vex renders the mix and copies the existing picture packets into the revision.
+
+In **Delivery**, choose **Original mix**, **Web** (−16 LUFS, −1.5 dBTP ceiling),
+or **Broadcast target** (−23 LUFS, −1 dBTP ceiling). Vex measures the selected
+range, masters it once, and checks the encoded audio. Clean and captioned
+versions share the mastered track. The delivery manifest records the
+measurements and whether the audio reached its target. Very short or silent
+ranges can have no measurable integrated loudness.
+
+```bash
+vex deliver ./launch.zip --project <project-id> --audio-profile web --captions both
+```
+
 ### Publish a cut
 
 Open **Delivery** in Studio to package your saved cut or a clip. Set start and

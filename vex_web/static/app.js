@@ -744,15 +744,34 @@ function renderDelivery() {
         <option value="clean">Clean video</option>
         <option value="both">Both versions</option>
       </select></label>
+      <label class="field">Audio finishing<select name="audio_profile" ${busy}>
+        <option value="original">Original mix</option>
+        <option value="web">Web · −16 LUFS</option>
+        <option value="broadcast">Broadcast target · −23 LUFS</option>
+      </select></label>
       <button type="submit" class="primary-btn" ${busy}>Export package</button>
       <p class="muted" id="delivery-status" role="status"></p>
     </form>` : ''}
     ${deliveries.length ? `<ul class="delivery-list">${deliveries.map(row => {
       const range = `${(row.start_frame / row.fps).toFixed(2)}–${(row.end_frame / row.fps).toFixed(2)}s`;
       return `<li><a href="/api/projects/${projectId}/delivery/${encodeURIComponent(row.id)}" download>Download package</a>
-        <span class="muted">${row.cut_version?.name ? esc(row.cut_version.name) + ' · ' : ''}Revision ${esc(row.revision)} · ${esc(range)} · ${esc(row.caption_mode)}</span></li>`;
+        <span class="muted">${row.cut_version?.name ? esc(row.cut_version.name) + ' · ' : ''}Revision ${esc(row.revision)} · ${esc(range)} · ${esc(row.caption_mode)}${deliveryAudioLabel(row.audio_mastering)}</span></li>`;
     }).join('')}</ul>` : ''}
   </section>`;
+}
+
+function deliveryAudioLabel(audio) {
+  if (!audio) return '';
+  if (audio.status === 'no_audio') return ' · Silent cut';
+  if (audio.status === 'unmeasurable') return ' · Loudness could not be measured';
+  const loudness = audio.after?.integrated_lufs;
+  const peak = audio.after?.true_peak_dbtp;
+  const measurements = [
+    Number.isFinite(loudness) && `${loudness.toFixed(1)} LUFS`,
+    Number.isFinite(peak) && `${peak.toFixed(1)} dBTP`,
+  ].filter(Boolean);
+  const measured = measurements.length ? ' · ' + measurements.join(' / ') : '';
+  return measured + (audio.status === 'outside_target' ? ' · Loudness outside target' : '');
 }
 
 function renderCutVersions() {
@@ -1739,6 +1758,7 @@ document.addEventListener('submit', (event) => {
     submitProductionEdit('delivery', {
       revision: project().revision,
       version: form.get('version') || null,
+      audio_profile: form.get('audio_profile'),
       start: form.get('start') || null, end: form.get('end') || null, captions: form.get('captions'),
     });
   }

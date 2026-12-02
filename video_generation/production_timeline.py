@@ -349,6 +349,33 @@ def compile_timeline_edits(timeline: dict, operations: list[dict[str, Any]]) -> 
             if track is None or type(gain) not in {int, float} or not 0 <= gain <= 1:
                 raise ValueError("Select an audio track and a gain between zero and one.")
             track["gain"] = gain
+        elif kind == "audio_clip_mix":
+            audio = result["audio"]
+            track_id = operation.get("track")
+            track = next((row for row in audio.get("tracks", []) if row["id"] == track_id), None)
+            clips = _voice_clips(result) if track_id is None else track["clips"] if track else []
+            start = _frame(operation.get("at"), result["fps"])
+            clip = next((row for row in clips if row["start_frame"] == start), None)
+            if clip is None:
+                raise ValueError("Select an audio clip at its start on the timeline.")
+            if "gain" in operation:
+                gain = operation["gain"]
+                if type(gain) not in {int, float} or not 0 <= gain <= 1:
+                    raise ValueError("Clip volume must be between zero and one.")
+                if gain != clip.get("gain", 1):
+                    clip["gain"] = gain
+            fades = {key + "_frames": _frame(operation[key], result["fps"])
+                     for key in ("fade_in", "fade_out") if key in operation}
+            if fades:
+                length = clip["duration_frames"]
+                if any(not 0 <= value <= length for value in fades.values()):
+                    raise ValueError("Each fade must fit inside the selected clip.")
+                for key in ("fade_in_frames", "fade_out_frames"):
+                    clip[key] = fades.get(key, min(clip.get(key, 0), length))
+                clip.pop("fade_offset_frames", None)
+                clip.pop("fade_span_frames", None)
+            if track_id is None:
+                audio.update(narration="", voice_clips=clips)
         elif kind == "place_media":
             _place_media(result, operation)
         elif kind == "audio_track_remove":

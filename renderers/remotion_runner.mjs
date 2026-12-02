@@ -209,7 +209,7 @@ const videoEncoding = (request) => {
 
 const parseRenderMode = (request) => {
   const mode = String(request.render_mode || 'final').trim().toLowerCase();
-  return new Set(['final', 'preview', 'stills', 'video', 'video_ranges', 'project_stills']).has(mode) ? mode : 'final';
+  return new Set(['final', 'preview', 'stills', 'video', 'audio', 'video_ranges', 'project_stills']).has(mode) ? mode : 'final';
 };
 
 const videoRanges = (request, duration) => {
@@ -273,12 +273,14 @@ const main = async () => {
   const renderProgress = [];
   const browserLogs = [];
 
-  const inputProps = await readJson(inputPropsPath);
+  const savedProps = await readJson(inputPropsPath);
   const request = await readJson(requestPath).catch(() => ({}));
   const renderMode = parseRenderMode(request);
+  const audioOnly = renderMode === 'audio';
+  const inputProps = audioOnly ? {...savedProps, audioOnly: true} : savedProps;
   const projectStills = renderMode === 'project_stills';
   const rangeVideo = renderMode === 'video_ranges';
-  const fullVideo = renderMode === 'video' || rangeVideo || projectStills;
+  const fullVideo = renderMode === 'video' || audioOnly || rangeVideo || projectStills;
   const candidateBatchFile = String(request.candidate_input_props_file || '').trim();
   const candidateBatchPath = candidateBatchFile
     ? path.join(jobDir, path.basename(candidateBatchFile))
@@ -328,7 +330,9 @@ const main = async () => {
       has_alpha: transparent,
       filename: 'visual.mov',
     };
-  if (fullVideo) {
+  if (audioOnly) {
+    mediaContract = {codec: 'wav', filename: 'mix.wav'};
+  } else if (fullVideo) {
     mediaContract = {image_format: 'png', color_space: 'bt709', ...videoEncoding(request)};
   }
   const contractKeys = [

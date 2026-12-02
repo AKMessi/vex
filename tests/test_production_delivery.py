@@ -14,6 +14,7 @@ from vex_runtime.production_edits import subtitle_patch
 from vex_runtime.studio_projects import import_verified_film
 from vex_visuals.evidence import file_digest, payload_digest
 from video_generation.production_captions import parse_captions, serialize_captions
+from video_generation.production_audio import LOUDNESS_TOLERANCE, master_delivery_audio, measure_audio, packet_hash
 from video_generation.production_timeline import apply_timeline_edits
 
 
@@ -103,6 +104,76 @@ def test_full_delivery_reuses_the_master_and_verifies_packages(tmp_path, saved_c
         delivery.read_delivery(spoiled, verify=True)
 
 
+@pytest.mark.parametrize("profile,target,ceiling", [("web", -16, -1.5), ("broadcast", -23, -1)])
+def test_mastered_delivery_reuses_picture_and_measures_the_packaged_pcm(tmp_path, saved_cut, profile, target, ceiling):
+    state, master, timeline = saved_cut
+    original = file_digest(master)
+    output = tmp_path / "mastered.zip"
+    report = delivery.publish_delivery(state, output, {"revision": state.revision, "audio_profile": profile})
+    sound = report["audio_mastering"]
+    assert sound["status"] == "verified"
+    assert sound["selected_samples"] == 96_000
+    assert abs(sound["after"]["integrated_lufs"] - target) <= LOUDNESS_TOLERANCE
+    assert sound["after"]["true_peak_dbtp"] <= ceiling
+    with ZipFile(output) as bundle:
+        movie = Path(bundle.extract("cut.mp4", tmp_path))
+    assert probe_video(str(movie))["video_frame_count"] == timeline["duration_frames"]
+    assert packet_hash(movie, "0:v:0") == packet_hash(master, "0:v:0")
+    assert packet_hash(movie, "0:a:0") == sound["packet_sha256"]
+    assert measure_audio(movie) == sound["after"]
+    assert file_digest(master) == original
+    assert delivery.read_delivery(output, verify=True) == report
+
+
+def test_mastered_subframe_audio_reports_peak_safety_without_a_loudness_claim(tmp_path, saved_cut):
+    state, _, _ = saved_cut
+    target = tmp_path / "short.zip"
+    report = delivery.publish_delivery(state, target, {
+        "revision": state.revision, "start": "1", "end": "25/24", "audio_profile": "web",
+    })
+    assert report["audio_mastering"]["status"] == "unmeasurable"
+    assert report["audio_mastering"]["selected_samples"] == 2_000
+    assert report["audio_mastering"]["after"]["true_peak_dbtp"] <= -1.5
+
+
+def test_mastered_audio_rechecks_hot_transients_after_aac(tmp_path):
+    if not shutil.which(config.FFMPEG_PATH):
+        pytest.skip("requires FFmpeg")
+    hot = tmp_path / "hot-transient.wav"
+    _run("-f", "lavfi", "-i",
+         r"aevalsrc=if(between(t\,0.7\,0.73)\,0.99*sin(2*PI*857*t)\,0.01*sin(2*PI*443*t)):s=48000:d=2",
+         "-c:a", "pcm_f32le", hot)
+    mastered = master_delivery_audio(hot, tmp_path, profile="web", start=0, end=48, fps=24)
+    assert mastered.report["before"]["true_peak_dbtp"] > -1.5
+    assert mastered.report["after"]["true_peak_dbtp"] <= -1.5
+    assert mastered.report["status"] in {"verified", "outside_target"}
+    assert measure_audio(mastered.path) == mastered.report["after"]
+
+
+@pytest.mark.skipif(os.getenv("VEX_RUN_RENDER_TESTS") != "1", reason="requires installed Remotion")
+def test_mix_only_revision_keeps_the_picture_and_renders_the_clip_fades(tmp_path, saved_cut):
+    from array import array
+    import math
+
+    from vex_runtime.production_edits import commit_production, preview_production
+
+    state, master, timeline = saved_cut
+    operation = {"op": "audio_clip_mix", "track": None, "at": "0", "gain": .5, "fade_in": "0.5", "fade_out": "0.5"}
+    patch = {"revision": state.revision, "operations": [operation]}
+    cut = preview_production(state, patch)
+    result = commit_production(state, cut["cut"])
+    assert result["mode"] == "audio_only"
+    assert result["rendered_frames"] == 0 and result["reused_frames"] == timeline["duration_frames"]
+    assert packet_hash(Path(state.working_file), "0:v:0") == packet_hash(master, "0:v:0")
+    def rms(at):
+        samples = array("h", _run("-ss", at, "-i", state.working_file, "-map", "0:a:0", "-t", "0.12", "-f", "s16le", "-"))
+        return math.sqrt(sum(sample**2 for sample in samples) / len(samples))
+
+    mid = rms("0.9")
+    assert rms("0.05") < mid / 2
+    assert rms("1.83") < mid / 2
+
+
 def test_clip_uses_the_saved_trim_offset_and_rebases_all_sidecars(tmp_path, saved_cut):
     state, master, _ = saved_cut
     state.timeline = [{"op": "trim_clip", "params": {"start": "1/4", "end": "7/4"}}]
@@ -151,7 +222,8 @@ def test_subtitle_import_builds_an_ordinary_uncommitted_proposal(saved_cut):
 
 
 @pytest.mark.skipif(os.getenv("VEX_RUN_RENDER_TESTS") != "1", reason="requires installed Remotion")
-def test_clean_delivery_removes_caption_pixels_and_reuses_original_mix(tmp_path, saved_cut):
+@pytest.mark.parametrize("profile", ["original", "web"])
+def test_clean_delivery_removes_caption_pixels_and_shares_the_mix(tmp_path, saved_cut, profile):
     from video_generation.remotion_revisions import revise_remotion_project
 
     state, master, _ = saved_cut
@@ -159,7 +231,8 @@ def test_clean_delivery_removes_caption_pixels_and_reuses_original_mix(tmp_path,
     assert evidence["passed"]
     state = import_verified_film(captioned, manifest, "Captioned film", "offline", "")
     package = tmp_path / "dual.zip"
-    report = delivery.publish_delivery(state, package, {"revision": state.revision, "captions": "both"})
+    report = delivery.publish_delivery(state, package, {"revision": state.revision, "captions": "both",
+                                                       "audio_profile": profile})
     assert report["caption_count"] == 2
     with ZipFile(package) as bundle:
         assert set(bundle.namelist()) == {
@@ -171,6 +244,11 @@ def test_clean_delivery_removes_caption_pixels_and_reuses_original_mix(tmp_path,
     def frame(path, number):
         return _run("-i", path, "-vf", f"select=eq(n\\,{number})", "-frames:v", 1, "-pix_fmt", "gray", "-f", "rawvideo", "-")
 
-    assert file_digest(burned) == file_digest(captioned)
+    if profile == "original":
+        assert file_digest(burned) == file_digest(captioned)
+    else:
+        assert report["audio_mastering"]["status"] == "verified"
+        assert packet_hash(burned, "0:a:0") == packet_hash(clean, "0:a:0") == report["audio_mastering"]["packet_sha256"]
+        assert packet_hash(burned, "0:v:0") == packet_hash(captioned, "0:v:0")
     original, alternate = frame(burned, 12), frame(clean, 12)
     assert sum(abs(a - b) > 20 for a, b in zip(original, alternate, strict=True)) > 200
