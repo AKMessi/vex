@@ -68,16 +68,18 @@ function MediaPlacement({assets, assetBase, playhead, fps, busy, add, pause}) {
   </details>;
 }
 
-function Timeline({initial, assetBase, plan, preview, mediaBin}) {
+function Timeline({initial, assetBase, plan, reload, preview, mediaBin}) {
   const player = useRef(null);
   const active = useRef(true);
   const dragged = useRef(null);
-  const [timeline, setTimeline] = useState(initial);
-  const [operations, setOperations] = useState([]);
+  const [draft, setDraft] = useState(initial);
+  const {timeline, operations} = draft;
   const [playhead, setPlayhead] = useState(0);
   const [selection, setSelection] = useState(null);
-  const [error, setError] = useState('');
+  const [chapter, setChapter] = useState('');
+  const [error, setError] = useState(initial.error);
   const [busy, setBusy] = useState(false);
+  const [conflict, setConflict] = useState(false);
 
   useEffect(() => {
     const current = player.current;
@@ -96,14 +98,19 @@ function Timeline({initial, assetBase, plan, preview, mediaBin}) {
     setBusy(true);
     setError('');
     try {
-      const planned = next.length ? await plan(next) : initial;
+      const updated = await (next === null ? reload() : plan(draft, next));
       if (!active.current) return;
       player.current.pause();
-      setTimeline(planned);
-      setOperations(next);
+      setDraft(updated);
+      setConflict(false);
+      setError(updated.error);
+      const planned = updated.timeline;
       if (![...planned.scenes, ...(planned.overlays || [])].some(clip => clip.id === selection)) setSelection(null);
     } catch (failure) {
-      if (active.current) setError(failure.message);
+      if (active.current) {
+        setError(failure.message);
+        setConflict(failure.status === 409);
+      }
     } finally {
       if (active.current) setBusy(false);
     }
@@ -122,6 +129,8 @@ function Timeline({initial, assetBase, plan, preview, mediaBin}) {
   const index = timeline.scenes.indexOf(selected);
   const full = [{start_frame: 0, duration_frames: timeline.duration_frames}];
   const voice = timeline.audio.voice_clips || (timeline.audio.narration ? full : []);
+  const frame = Math.min(playhead, timeline.duration_frames - 1);
+  const marker = timeline.markers?.find(row => row.start_frame === frame);
   const waveUrl = (src) => assetBase.replace(/production-asset\/$/, 'production-waveform/') + encodeURIComponent(src);
   const block = (clip) => ({
     left: `${100 * clip.start_frame / timeline.duration_frames}%`,
@@ -180,6 +189,24 @@ function Timeline({initial, assetBase, plan, preview, mediaBin}) {
     </React.Fragment>)}
     {lane('Captions', timeline.captions.map(cue => <button type="button" key={cue.id}
       className="live-segment caption" style={block(cue)} title={cue.text} onClick={() => seek(cue.start_frame)}>{cue.text}</button>))}
+    <details className="shot-replacement">
+      <summary>Chapters</summary>
+      {timeline.markers?.length > 0 && <div className="live-edit-controls">{timeline.markers.map((row, index) =>
+        <button key={index} type="button" className="secondary-btn"
+          onClick={() => { seek(row.start_frame); setChapter(row.text); }}>
+          {timeLabel(row.start_frame, timeline.fps)} · {row.text}
+        </button>)}</div>}
+      <form className="shot-form" onSubmit={event => {
+        event.preventDefault();
+        add({op: "marker_set", at: `${frame}/${timeline.fps}`, text: chapter});
+      }}>
+        <label className="field">Chapter title<input value={chapter} onChange={event => setChapter(event.target.value)}
+          maxLength={120} required disabled={busy} /></label>
+        <button className="secondary-btn" type="submit" disabled={busy}>Set chapter at playhead</button>
+        {marker && <button className="secondary-btn" type="button" disabled={busy}
+          onClick={() => add({op: "marker_remove", at: `${frame}/${timeline.fps}`})}>Remove chapter at playhead</button>}
+      </form>
+    </details>
     <MediaPlacement assets={mediaBin} assetBase={assetBase} playhead={playhead} fps={timeline.fps} busy={busy} add={add}
       pause={() => player.current.pause()} />
     <div className="live-edit-controls">
@@ -197,14 +224,16 @@ function Timeline({initial, assetBase, plan, preview, mediaBin}) {
       <button type="button" className="secondary-btn" disabled={busy || !voice.length}
         onClick={() => add({op: 'voice_gain', gain: timeline.audio.voice_gain === 0 ? 1 : 0})}>
         {timeline.audio.voice_gain === 0 ? 'Restore voice' : 'Mute voice'}</button>
-      <button type="button" className="primary-btn" disabled={busy || !operations.length} onClick={() => preview(operations)}>
+      <button type="button" className="primary-btn" disabled={busy || conflict || draft.error || !operations.length}
+        onClick={() => preview(draft)}>
         Review and save
       </button>
       {operations.length > 0 && <button type="button" className="secondary-btn" disabled={busy}
         onClick={() => updateDraft(operations.slice(0, -1))}>Undo draft edit</button>}
     </div>
-    {busy && <p role="status">Updating the draft…</p>}
+    {busy ? <p role="status">Saving draft…</p> : operations.length > 0 && <p role="status">Draft saved</p>}
     {error && <p role="alert">{error}</p>}
+    {conflict && <button type="button" className="secondary-btn" disabled={busy} onClick={() => updateDraft(null)}>Reload saved draft</button>}
   </>;
 }
 

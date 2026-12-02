@@ -2,7 +2,7 @@ name: CI
 
 on:
   push:
-    branches: [main, feat/visual-harness-native-vision, feat/studio-complete, feat/studio-architecture-complete, feat/studio-publishing, feat/studio-media-bin, feat/studio-cut-versions]
+    branches: [main, feat/visual-harness-native-vision, feat/studio-complete, feat/studio-architecture-complete, feat/studio-publishing, feat/studio-media-bin, feat/studio-cut-versions, feat/studio-drafts-and-chapters]
   pull_request:
 
 permissions:

@@ -192,15 +192,20 @@ def preview_version(state: ProjectState, identity: object) -> Path:
 
 def restore_version(state: ProjectState, selector: object) -> dict:
     card, target = load_version(state, selector)
-    if _key(state) == _key(target):
-        latest = read_snapshot(state.working_dir)
-        if latest is None or latest["revision"] != state.revision:
-            raise ProjectRevisionConflict("The project changed. Refresh it before opening a named cut.")
-        return {"version": card, "revision": state.revision, "changed": False}
     if card["editable"]:
         from vex_runtime.production_edits import open_timeline
 
         open_timeline(target)
+    changed = reopen_cut(state, target)
+    return {"version": card, "revision": state.revision, "changed": changed}
+
+
+def reopen_cut(state: ProjectState, target: ProjectState) -> bool:
+    if _key(state) == _key(target):
+        latest = read_snapshot(state.working_dir)
+        if latest is None or latest["revision"] != state.revision:
+            raise ProjectRevisionConflict("The project changed. Refresh it before opening a named cut.")
+        return False
     # Keep project identity and current shared resources. Editing and chat state
     # belong to the cut being reopened.
     for key in _PROJECT_ARTIFACTS:
@@ -213,7 +218,7 @@ def restore_version(state: ProjectState, selector: object) -> dict:
     entry = _entry(f"Before opening cut (revision {state.revision})")
     target.save(previous_cut=entry)
     state.restore_snapshot(target.capture_snapshot(), persist=False)
-    return {"version": card, "revision": state.revision, "changed": True}
+    return True
 
 
 def keep_previous(connection: sqlite3.Connection, entry: dict, snapshot: dict) -> None:

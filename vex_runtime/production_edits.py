@@ -114,7 +114,8 @@ def _revision_folder(state: ProjectState, cut: object) -> Path:
     return path
 
 
-def _patch(state: ProjectState, patch: dict, *, verify_assets: bool = True) -> tuple[Path, list[dict], dict, dict[str, Path]]:
+def _patch(state: ProjectState, patch: dict, *, verify_assets: bool = True,
+           allow_noop: bool = False) -> tuple[Path, list[dict], dict, dict[str, Path]]:
     if type(patch.get("revision")) is not int or patch["revision"] != state.revision:
         raise ValueError("The project changed. Inspect the current cut and create a new proposal.")
     operations = patch.get("operations")
@@ -126,7 +127,7 @@ def _patch(state: ProjectState, patch: dict, *, verify_assets: bool = True) -> t
     resolved, assets = resolve_placements(state, operations, verify=verify_assets)
     edited = apply_timeline_edits(original, [*trims, *resolved])
     current = apply_timeline_edits(original, trims)
-    if edited == current:
+    if not allow_noop and edited == current:
         raise ValueError("This proposal does not change the cut.")
     _verify_locks(state, current, edited)
     return source, [*trims, *resolved], edited, assets
@@ -191,7 +192,7 @@ def _preview_frames(timeline: dict, operations: list[dict]) -> tuple[int, ...]:
             for index in range(count):
                 cue = cues[index * (len(cues) - 1) // max(1, count - 1)]
                 frames.add(cue["start_frame"] + cue["duration_frames"] // 2)
-        if operation["op"] == "place_media":
+        if operation["op"] in {"place_media", "marker_set", "marker_remove"}:
             from video_generation.production_timeline import _frame
 
             start = _frame(operation["at"], timeline["fps"])
@@ -206,7 +207,7 @@ def _preview_frames(timeline: dict, operations: list[dict]) -> tuple[int, ...]:
     return tuple(sorted(frames)[:12])
 
 
-def preview_production(state: ProjectState, patch: dict) -> dict:
+def preview_production(state: ProjectState, patch: dict, *, saved_draft: dict | None = None) -> dict:
     source, edits, timeline, assets = _patch(state, patch)
     path = source / "input_props.json"
     source_digest = file_digest(path)
@@ -224,6 +225,8 @@ def preview_production(state: ProjectState, patch: dict) -> dict:
     if file_digest(path) != source_digest:
         raise ValueError("The source composition changed during preview.")
     draft = {"patch": patch, "source_sha256": source_digest, "receipt_sha256": payload_digest(receipt)}
+    if saved_draft is not None:
+        draft["saved_draft"] = saved_draft
     (manifest.parent / "proposal.json").write_text(json.dumps(draft, allow_nan=False), encoding="utf-8")
     report = _read_object(manifest)
     speech = [name for name in report["asset_sha256"] if name.startswith("speech_")]
@@ -397,16 +400,23 @@ def commit_production(state: ProjectState, cut: str, *, on_progress=None) -> dic
     report = _read_object(folder / "revision.json")
     if report.get("status") != "previewed" or payload_digest(report["receipt"]) != draft["receipt_sha256"]:
         raise ValueError("The proposal has no matching preview evidence.")
+    saved_draft = draft.get("saved_draft")
+    if saved_draft is not None:
+        from vex_runtime.production_drafts import check_draft_token
+
+        check_draft_token(state, saved_draft)
     for row in report["receipt"]["frames"]:
         _verify_preview_frame(folder, report["receipt"], row["frame"])
     source, edits, _, assets = _patch(state, draft["patch"])
     if file_digest(source / "input_props.json") != draft["source_sha256"]:
         raise ValueError("The saved composition changed. Preview the edit again.")
-    return deliver_production(state, source, edits, {}, expected=report, on_progress=on_progress, staged_assets=assets)
+    return deliver_production(state, source, edits, {}, expected=report, on_progress=on_progress,
+                              staged_assets=assets, saved_draft=saved_draft)
 
 
 def deliver_production(state: ProjectState, source: Path, edits: list[dict], replacements: dict[str, Path],
-                       *, expected: dict | None = None, on_progress=None, staged_assets: dict[str, Path] | None = None) -> dict:
+                       *, expected: dict | None = None, on_progress=None, staged_assets: dict[str, Path] | None = None,
+                       saved_draft: dict | None = None) -> dict:
     if on_progress:
         on_progress("Rendering the revised cut", 0.2)
     output, manifest, receipt = revise_remotion_project(
@@ -432,16 +442,17 @@ def deliver_production(state: ProjectState, source: Path, edits: list[dict], rep
         (manifest.parent / "audio_measurement.json").write_text(json.dumps(audio), encoding="utf-8")
     if on_progress:
         on_progress("Saving the verified cut", 0.94)
-    _save_cut(state, output, manifest.parent)
+    _save_cut(state, output, manifest.parent, **({"saved_draft": saved_draft} if saved_draft is not None else {}))
     return {"success": True, "message": "Revised cut saved.", "revision": state.revision,
             **receipt["rendering"], **({"audio": audio} if audio is not None else {})}
 
 
-def _save_cut(state: ProjectState, output: Path, folder: Path) -> None:
+def _save_cut(state: ProjectState, output: Path, folder: Path, *, saved_draft: dict | None = None) -> None:
     promote_working_file(
         state, output, operation={"op": OPERATION, "params": {"cut": folder.name},
                                   "description": "Saved an editable production cut"},
         metadata=probe_video(str(output)), asset_source=OPERATION,
+        **({"saved_draft": saved_draft} if saved_draft is not None else {}),
     )
 
 

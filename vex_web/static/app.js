@@ -77,6 +77,7 @@ let modalReturnAction = '';
 let playerScript;
 let unmountLive;
 let cutComparison = null;
+let draftOpenSequence = 0;
 
 function esc(value) {
   return String(value ?? '').replace(/[&<>'"]/g, (char) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', "'": '&#39;', '"': '&quot;' }[char]));
@@ -272,6 +273,10 @@ async function pollTask(taskId, generation, failures) {
       results.push({ status: 'rejected', reason: error });
     }
     if (generation !== pollGeneration || projectId !== state.selectedId) return;
+    if (task.kind === 'draft-reopen' && task.status === 'succeeded') {
+      state.mediaKind = 'live';
+      draftOpenSequence += 1;
+    }
     render();
     const refreshFailure = results.find((result) => result.status === 'rejected');
     if (refreshFailure) showError(refreshFailure.reason.message);
@@ -460,7 +465,7 @@ function renderVideoCard() {
     <button type="button" data-media="current" aria-pressed="${!source && !live}">Current cut</button>
     <button type="button" data-media="source" aria-pressed="${source}">Source</button>
     ${cut?.shots?.length ? `<button type="button" data-media="live" aria-pressed="${live}">Live timeline</button>` : ''}
-  </div></div>${live ? `<div id="vex-live-player" data-version="${esc(current.project_id)}:${cut.revision}"><p role="status">Opening live timeline…</p></div>`
+  </div></div>${live ? `<div id="vex-live-player" data-version="${esc(current.project_id)}:${cut.revision}:${draftOpenSequence}"><p role="status">Opening live timeline…</p></div>`
       : `<div class="video-frame">${playback ? `<video id="working-video" controls playsinline preload="metadata" src="${esc(playback.pathname + playback.search)}" aria-label="${source ? 'Original footage' : 'Current working cut'}"></video>` : `<div class="video-empty">${icon('film')}<p>No working video available.</p></div>`}</div>`}
   <div id="media-feedback" class="media-feedback" hidden><span role="status"></span>${state.browserPreview ? '' : '<button type="button" class="secondary-btn" data-action="browser-preview">Prepare browser preview</button>'}</div>
   ${current ? `<div class="media-meta"><span>${esc(current.duration)}</span><span>${esc(current.resolution)}</span><span>${esc(current.fps)} fps</span></div>` : ''}</section>`;
@@ -819,6 +824,19 @@ function renderMediaBin() {
   </section>`;
 }
 
+function renderSavedDrafts() {
+  const drafts = array(state.detail?.production_drafts);
+  if (!drafts.length) return '';
+  const busy = isBusy() ? 'disabled' : '';
+  return `<section class="card timeline-card">
+    <div class="timeline-headline"><h3>Saved drafts</h3></div>
+    <ul class="delivery-list">${drafts.map(row => `<li>
+      <span>${esc(row.edit_count)} ${row.edit_count === 1 ? 'edit' : 'edits'} · revision ${esc(row.base_revision)}</span>
+      <button class="secondary-btn" type="button" data-reopen-draft="${esc(row.id)}" ${busy}>Open draft</button>
+    </li>`).join('')}</ul>
+  </section>`;
+}
+
 function renderDeliveryRange() {
   const form = document.querySelector('[data-form="delivery"]');
   if (!form) return;
@@ -840,7 +858,7 @@ function renderStudio() {
     ${state.detail?.media?.available ? `<a class="secondary-btn" href="${esc(state.detail.media.current)}" download="${esc(state.detail.media.download_name)}">Download cut</a>` : ''}
   </div></div>
     <div class="editor-grid"><section class="card conversation-panel"><header class="card-header"><h3>Conversation</h3><span class="conversation-model">${esc(current.model || current.provider)}</span></header><div id="conversation" class="conversation" aria-label="Edit conversation">${renderMessages()}</div>${renderComposer()}</section>
-    <div class="preview-column">${renderVideoCard()}${renderCutVersions()}${renderMediaBin()}${renderDelivery()}${renderProductionTimeline() || renderTimeline()}${renderProductionEditing()}${renderMediaSearch()}${renderTrace()}</div></div>`;
+    <div class="preview-column">${renderVideoCard()}${renderSavedDrafts()}${renderCutVersions()}${renderMediaBin()}${renderDelivery()}${renderProductionTimeline() || renderTimeline()}${renderProductionEditing()}${renderMediaSearch()}${renderTrace()}</div></div>`;
 }
 
 function renderProjects() {
@@ -926,6 +944,7 @@ function renderTaskStatus() {
   });
   document.querySelectorAll('[data-cut-action="restore"], [data-form="cut-version"] :is(input,button)')
     .forEach(control => { control.disabled = busy; });
+  document.querySelectorAll('[data-reopen-draft]').forEach(control => { control.disabled = busy; });
   renderDeliveryRange();
   updateMessages();
 }
@@ -1016,16 +1035,35 @@ async function bindLivePlayer() {
   const projectId = state.selectedId;
   const base = `/api/projects/${encodeURIComponent(projectId)}/`;
   try {
-    const [player, current] = await Promise.all([loadLivePlayer(), api(base + 'production-live')]);
+    const [player, current] = await Promise.all([loadLivePlayer(), api(base + 'production-draft')]);
     if (!root.isConnected) return;
     const mounted = player.mount(root, {
-      initial: current.timeline, assetBase: base + 'production-asset/',
+      initial: current, assetBase: base + 'production-asset/',
       mediaBin: array(state.detail?.media_bin),
-      plan: async operations => (await api(base + 'production-live', {
-        method: 'POST', headers: {'Content-Type': 'application/json'},
-        body: JSON.stringify({revision: current.revision, operations}),
-      })).timeline,
-      preview: operations => submitProductionEdit('production-preview', {revision: current.revision, operations}),
+      plan: async (draft, operations) => {
+        const updated = await api(base + 'production-draft', {
+          method: 'POST', headers: {'Content-Type': 'application/json'},
+          body: JSON.stringify({revision: draft.revision, token: draft.token, operations}),
+        });
+        if (state.selectedId === projectId && state.detail) {
+          const drafts = array(state.detail.production_drafts).filter(row => row.id !== updated.id);
+          state.detail.production_drafts = updated.entry ? [updated.entry, ...drafts] : drafts;
+        }
+        if (root.isConnected && project()?.revision !== updated.revision) {
+          await refreshDetail();
+          render();
+        }
+        return updated;
+      },
+      reload: async () => {
+        const fresh = await api(base + 'production-draft');
+        if (root.isConnected && project()?.revision !== fresh.revision) {
+          await refreshDetail();
+          render();
+        }
+        return fresh;
+      },
+      preview: draft => submitProductionEdit('production-draft', {action: 'review', revision: draft.revision, token: draft.token}),
     });
     unmountLive = mounted.unmount;
     root.updateMedia = mounted.updateMedia;
@@ -1514,14 +1552,15 @@ async function refreshAll() {
 }
 
 document.addEventListener('click', (event) => {
+  const reopen = event.target.closest('[data-reopen-draft]');
+  if (reopen) {
+    submitProductionEdit('production-draft', {action: 'reopen', id: reopen.dataset.reopenDraft, revision: project().revision});
+    return;
+  }
   const cut = event.target.closest('[data-cut-action]');
   if (cut) {
     const id = cut.dataset.cutId;
     if (cut.dataset.cutAction === 'restore') {
-      if (document.querySelector('#vex-live-player [aria-label="Playhead"]:not([data-saved-playhead])')) {
-        showError('Review and save the live draft or undo its draft edits before opening another cut.');
-        return;
-      }
       submitProductionEdit('cut-version', {action: 'restore', id, revision: project().revision});
     } else {
       cutComparison = cut.dataset.cutAction === 'close' ? null : {projectId: state.selectedId, right: id, left: ''};

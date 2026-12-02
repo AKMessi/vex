@@ -2814,6 +2814,53 @@ def place_media_command(
         raise typer.Exit(code=1) from exc
 
 
+@app.command("draft")
+def draft_command(
+    project: str = typer.Option(..., help="Studio project ID."),
+    patch: Path | None = typer.Option(None, help="Save a JSON operation list or production patch as the draft."),
+    reopen: str | None = typer.Option(None, help="Reopen the base of a saved draft by ID."),
+    review: bool = typer.Option(False, "--review", help="Render a review for the current draft."),
+    discard: bool = typer.Option(False, "--discard", help="Clear the draft on the current cut."),
+) -> None:
+    """Inspect, recover, or review a persistent draft shared with Studio."""
+    from vex_runtime.production_drafts import current_draft, list_drafts, preview_draft, reopen_draft, update_draft
+
+    try:
+        config.reload_settings()
+        if sum((patch is not None, reopen is not None, review, discard)) > 1:
+            raise ValueError("Choose one draft action.")
+        state = ProjectState.load(project)
+        if reopen is not None:
+            report = reopen_draft(state, reopen)
+        elif patch or review or discard:
+            saved = current_draft(state)
+            if review:
+                report = preview_draft(state, state.revision, saved["token"])
+                report["directory"] = str(Path(state.working_dir) / "production_cuts" / report["cut"])
+            else:
+                operations, revision = [], state.revision
+                if patch:
+                    changes = json.loads(patch.read_text(encoding="utf-8"))
+                    if isinstance(changes, dict):
+                        revision, operations = changes.get("revision", revision), changes.get("operations")
+                    else:
+                        operations = changes
+                report = update_draft(state, revision, saved["token"], operations)
+                report.pop("timeline")
+        else:
+            report = {"drafts": list_drafts(state)}
+            try:
+                active = current_draft(state)
+                active.pop("timeline")
+                report["current"] = active
+            except (ValueError, FileNotFoundError):
+                report["current"] = None
+        typer.echo(json.dumps(report, ensure_ascii=False, indent=2))
+    except (ValueError, OSError, RuntimeError, VideoEngineError) as exc:
+        console.print(Text(str(exc), style="red"))
+        raise typer.Exit(code=1) from exc
+
+
 @app.command("cut-version")
 def cut_version_command(
     project: str = typer.Option(..., help="Studio project ID."),

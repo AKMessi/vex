@@ -44,6 +44,7 @@ from vex_runtime.edit_graph import EditGraph
 from vex_runtime.locking import exclusive_file_lock, process_is_running
 from vex_runtime.media_search import search_media
 from vex_runtime.project_catalog import catalog_path, initialize_catalog
+from vex_runtime.production_drafts import DraftConflict, current_draft, list_drafts, preview_draft, reopen_draft, update_draft
 from vex_runtime.production_references import MAX_REFERENCE_BYTES, open_reference, remove_reference, save_reference
 from vex_runtime.studio_projects import create_project
 from vex_web.media_preview import browser_preview, media_fingerprint
@@ -644,6 +645,7 @@ def _project_detail(state: ProjectState) -> dict[str, Any]:
         "deliveries": _recent_deliveries(state),
         "media_bin": list_bin(state),
         "cut_versions": list_versions(state),
+        "production_drafts": list_drafts(state),
         "project": {
             "project_id": state.project_id,
             "revision": state.revision,
@@ -1358,7 +1360,7 @@ class VexRequestHandler(BaseHTTPRequestHandler):
             self._send_error(exc.status, str(exc))
         elif isinstance(exc, FileNotFoundError):
             self._send_error(HTTPStatus.NOT_FOUND, str(exc) or "Not found.")
-        elif isinstance(exc, RuntimeError):
+        elif isinstance(exc, (RuntimeError, DraftConflict)):
             self._send_error(HTTPStatus.CONFLICT, str(exc) or "The project is busy.")
         elif isinstance(exc, (ValueError, OSError, VideoEngineError)):
             self._send_error(HTTPStatus.BAD_REQUEST, str(exc) or "Unable to handle request.")
@@ -1507,6 +1509,9 @@ class VexRequestHandler(BaseHTTPRequestHandler):
         if len(segments) == 4 and segments[3] == "production-live":
             self._send_json({"revision": state.revision, "timeline": live_timeline(state)})
             return
+        if len(segments) == 4 and segments[3] == "production-draft":
+            self._send_json(current_draft(state))
+            return
         if len(segments) == 5 and segments[3] in {"production-asset", "production-waveform"}:
             asset = waveform if segments[3] == "production-waveform" else live_media
             self._send_file_range(asset(state, segments[4]))
@@ -1559,6 +1564,30 @@ class VexRequestHandler(BaseHTTPRequestHandler):
             return
         if action == "production-live":
             self._send_json({"timeline": live_timeline(state, self._read_json())})
+            return
+        if action == "production-draft":
+            payload = self._read_json()
+            command = payload.get("action", "update")
+            if command == "update":
+                self._send_json(update_draft(state, payload.get("revision"), payload.get("token"), payload.get("operations")))
+                return
+            if command not in ("reopen", "review"):
+                raise ValueError("Choose update, reopen, or review for the draft.")
+
+            def handle_draft(task: WebTask) -> dict[str, Any]:
+                current = _project_state(state.project_id)
+                if type(payload.get("revision")) is not int or payload["revision"] != current.revision:
+                    raise DraftConflict("The working cut changed. Reload it before opening the draft.")
+                if command == "reopen":
+                    return {"success": True, "message": "Saved draft opened.", **reopen_draft(current, payload.get("id"))}
+                self.tasks.production_progress(task, "Preparing the saved draft for review", 0.15)
+                return {"success": True, "message": "Preview ready to review.",
+                        **preview_draft(current, payload["revision"], payload.get("token"))}
+
+            kind = "draft-reopen" if command == "reopen" else "draft-review"
+            task = self.tasks.submit(state.project_id, kind, "Opening draft" if command == "reopen" else "Reviewing draft",
+                                     handle_draft)
+            self._send_json(self.tasks.snapshot(task.task_id) or task.to_dict(), 202)
             return
         if action == "cut-version":
             payload = self._read_json()

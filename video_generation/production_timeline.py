@@ -294,6 +294,22 @@ def compile_timeline_edits(timeline: dict, operations: list[dict[str, Any]]) -> 
                 raise ValueError("Choose a caption and enter 1 to 280 characters.")
             if value.strip() != cue["text"]:
                 cue.update(id=cue_id(cue), text=value.strip())
+        elif kind in {"marker_set", "marker_remove"}:
+            frame = _frame(operation.get("at"), result["fps"])
+            if not 0 <= frame < result["duration_frames"]:
+                raise ValueError("A chapter must start on a frame inside the cut.")
+            markers = [row for row in result.get("markers", []) if row["start_frame"] != frame]
+            if kind == "marker_set":
+                title = operation.get("text")
+                if not isinstance(title, str) or not 1 <= len(title.strip()) <= 120 or not title.strip().isprintable():
+                    raise ValueError("Enter a chapter title of 1 to 120 printable characters.")
+                markers.append({"start_frame": frame, "text": title.strip()})
+            if len(markers) > 4000:
+                raise ValueError("This cut already has 4,000 chapter markers.")
+            if markers:
+                result["markers"] = sorted(markers, key=lambda row: row["start_frame"])
+            else:
+                result.pop("markers", None)
         elif kind == "caption_track":
             cues = operation.get("cues")
             if not isinstance(cues, list) or len(cues) > 4000:
