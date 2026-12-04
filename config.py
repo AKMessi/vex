@@ -23,7 +23,7 @@ PROVIDER = "gemini"
 GEMINI_API_KEY = None
 GEMINI_MODEL = "gemma-4-31b-it"
 ANTHROPIC_API_KEY = None
-CLAUDE_MODEL = "claude-sonnet-4-5"
+CLAUDE_MODEL = "claude-sonnet-4-6"
 GROQ_API_KEY = None
 GROQ_MODEL = "qwen/qwen3.8-27b"
 GROQ_TIMEOUT_SEC = 90.0
@@ -396,7 +396,7 @@ def reload_settings() -> None:
     GEMINI_API_KEY = os.getenv("GEMINI_API_KEY")
     GEMINI_MODEL = os.getenv("GEMINI_MODEL", "gemma-4-31b-it")
     ANTHROPIC_API_KEY = os.getenv("ANTHROPIC_API_KEY")
-    CLAUDE_MODEL = os.getenv("CLAUDE_MODEL", "claude-sonnet-4-5")
+    CLAUDE_MODEL = os.getenv("CLAUDE_MODEL", "claude-sonnet-4-6")
     OPENAI_COMPAT_BASE_URL = os.getenv("OPENAI_COMPAT_BASE_URL", "http://localhost:11434/v1").strip().rstrip("/")
     OPENAI_COMPAT_API_KEY = os.getenv("OPENAI_COMPAT_API_KEY", "").strip()
     OPENAI_COMPAT_MODEL = os.getenv("OPENAI_COMPAT_MODEL", "qwen2.5-coder:14b").strip()
