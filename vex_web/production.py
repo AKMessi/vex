@@ -125,6 +125,7 @@ def replace_studio_shot(
     return {
         "success": True, "message": "Shot revision ready", "project_id": revision.project_id,
         "rendered_frames": rendering["rendered_frames"], "reused_frames": rendering["reused_frames"],
+        "assembly": rendering.get("assembly"),
     }
 
 

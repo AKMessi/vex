@@ -6,6 +6,13 @@ renders sample frames, and stores a receipt. Saving checks the project revision
 and the composition, runtime and media hashes from the preview. The saved cut
 joins the project's Undo and Redo history after delivery checks pass.
 
+New MP4 exports place independently decodable frames at shot boundaries.
+A picture edit can render the affected shots and copy the rest of the previous
+export, including its audio. Vex checks the exact video packet payload and
+position for every frame before accepting the result. Repeated picture edits
+can keep the approved frames at their original quality. A changed canvas,
+shot timing, or incompatible export can take the regular render path.
+
 In Studio, open a generated film and use **Revise this cut**, or select **Open
 footage as an editable cut**. Vex opens retained source ranges, linked audio,
 and approved visual overlays as separate timeline elements. Legacy effects

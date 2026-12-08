@@ -228,6 +228,19 @@ const videoRanges = (request, duration) => {
   return ranges;
 };
 
+const shotKeyframes = (timeline, start = 0, end = timeline.duration_frames) => {
+  const boundaries = timeline.scenes.map((scene) => scene.start_frame);
+  if (boundaries.length > 128 || boundaries.some((frame) => !Number.isInteger(frame))) return undefined;
+  const times = boundaries.filter((frame) => frame > start && frame < end)
+    .map((frame) => ((frame - start) / timeline.fps).toFixed(9));
+  if (!times.length) return undefined;
+  return ({args}) => {
+    // The stitcher may only mux audio and already-encoded picture.
+    if (!args.includes('libx264')) return args;
+    return [...args.slice(0, -1), '-force_key_frames', times.join(','), args.at(-1)];
+  };
+};
+
 const previewScale = (request) => {
   const value = Number(request.preview_scale);
   return Number.isFinite(value) ? Math.max(0.25, Math.min(1, value)) : 0.5;
@@ -295,7 +308,8 @@ const main = async () => {
   const timelineHasAudio = ({audio}) => Boolean(audio.narration || audio.music || audio.voice_clips?.length || audio.tracks?.some(track => track.clips.length));
   const hasAudio = fullVideo && timelineHasAudio(inputProps.timeline);
   const hasProjectMedia = fullVideo && [inputProps, ...projectVariants.map((item) => item.input_props)]
-    .some(({timeline}) => timelineHasAudio(timeline) || timeline.scenes.some((scene) => scene.media));
+    .some(({timeline}) => timelineHasAudio(timeline) || timeline.overlays?.length
+      || timeline.scenes.some((scene) => scene.media));
   const compositionId = fullVideo ? 'VexGeneratedVideo' : COMPOSITION_ID;
   const requestedMediaContract = request.media_contract && typeof request.media_contract === 'object'
     ? request.media_contract
@@ -521,6 +535,9 @@ const main = async () => {
             colorSpace: mediaContract.color_space,
             scale: renderMode === 'preview' ? previewScale(request) : 1,
             crf: renderMode === 'preview' ? 22 : mediaContract.crf,
+            ffmpegOverride: (renderMode === 'video' || rangeVideo) && mediaContract.codec === 'h264'
+              ? shotKeyframes(inputProps.timeline, render.start, render.end)
+              : undefined,
             logLevel: 'warn',
             overwrite: true,
             timeoutInMilliseconds,

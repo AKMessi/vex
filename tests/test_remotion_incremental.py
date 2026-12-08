@@ -64,6 +64,15 @@ def test_reuse_refuses_a_caption_edit_or_a_changed_shot_boundary():
         incremental._shot_ranges(before, after)
 
 
+def test_visually_overlapping_layers_dirty_the_range_when_their_order_changes():
+    before, after = _timeline(), _timeline()
+    front = {"id": "front", "start_frame": 12, "duration_frames": 20, "track": 2}
+    back = {"id": "back", "start_frame": 16, "duration_frames": 20, "track": 1}
+    before["overlays"], after["overlays"] = [back, front], [front, back]
+
+    assert incremental._shot_ranges(before, after) == (((12, 36),), {"shot-0", "shot-1"})
+
+
 @pytest.mark.parametrize(("tamper", "error"), [
     ("source-asset", "source media"),
     ("revision-asset", "audio track"),
@@ -94,6 +103,7 @@ def test_receipt_requires_matching_inputs_and_a_fresh_picture(tmp_path, monkeypa
     }
     if tamper == "reuse-depth":
         incremental.record_delivery(original / "input_props.json", output, receipt, reuse_passes=2)
+        assert incremental._plan_reuse(original, revised, allow_packet_copy=True).passes == 2
     else:
         files[tamper].write_bytes(b"modified")
     with pytest.raises(ValueError, match=error):

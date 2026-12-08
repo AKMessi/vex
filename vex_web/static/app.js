@@ -281,6 +281,9 @@ async function pollTask(taskId, generation, failures) {
     const refreshFailure = results.find((result) => result.status === 'rejected');
     if (refreshFailure) showError(refreshFailure.reason.message);
     if (task.status === 'failed') showError(task.error || task.message || 'The edit failed.');
+    else if (task.status === 'succeeded' && task.result?.assembly === 'packet_copy') {
+      showNotice(`${task.message || 'Edit completed.'} Kept ${task.result.reused_frames} frames at original quality.`);
+    }
     else showNotice(task.message || 'Edit completed.');
   } catch (error) {
     if (generation !== pollGeneration || state.taskId !== taskId) return;
@@ -565,7 +568,7 @@ function renderProductionTimeline() {
   const busy = isBusy() ? 'disabled' : '';
   return `<section class="card timeline-card"><div class="timeline-headline"><span>Film shots</span><span>${esc(shots.length)} ${shots.length === 1 ? 'shot' : 'shots'}</span></div>
     <div class="timeline-strip">${segments}</div>
-    ${revision?.project_id ? `<div class="shot-result"><span>${revision.reused_frames ? `${esc(revision.rendered_frames)} frames rendered · ${esc(revision.reused_frames)} reused` : 'Full render verified'}</span><button type="button" class="secondary-btn" data-project="${esc(revision.project_id)}">Open revised cut</button></div>` : ''}
+    ${revision?.project_id ? `<div class="shot-result"><span>${revision.reused_frames ? `${esc(revision.rendered_frames)} frames rendered · ${esc(revision.reused_frames)} ${revision.assembly === 'packet_copy' ? 'copied at original quality' : 'reused'}` : 'Full render verified'}</span><button type="button" class="secondary-btn" data-project="${esc(revision.project_id)}">Open revised cut</button></div>` : ''}
     <details class="shot-replacement"><summary>Replace a shot</summary>
       <form data-form="shot-revision" class="shot-form">
         <label class="field">Shot<select name="shot_id" ${busy}>${options}</select></label>
