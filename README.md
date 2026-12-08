@@ -556,8 +556,9 @@ or open **Replace a shot** to add an image or video and save it as a new cut.
 Under **Revise this cut**, you can split or reorder shots, edit captions,
 record a replacement line, change the canvas, or direct a selected shot in
 plain English. Review the proposed frames before saving. The revision goes
-into the same project's Undo and Redo history. If the previous MP4 qualifies
-for reuse, changing a caption redraws only the frames that display it.
+into the same project's Undo and Redo history. For eligible MP4 cuts, changing
+a shot, caption, or overlay renders the affected picture and copies the
+untouched encoded frames exactly, even over repeated revisions.
 
 Use **Live timeline** to play and edit picture, voice, music, and captions
 before rendering. **Find footage or spoken words** searches local assets,

@@ -3148,7 +3148,9 @@ def render_video_project_command(
     console.print(f"Rendered {output}\nRevision report {revision}")
     if receipt["rendering"]["mode"] == "shot_ranges":
         rendering = receipt["rendering"]
-        console.print(f"Rendered {rendering['rendered_frames']} changed frames and reused {rendering['reused_frames']} frames.")
+        reuse = "copied without re-encoding" if rendering.get("assembly") == "packet_copy" else "reused"
+        console.print(f"Rendered {rendering['rendered_frames']} frames. "
+                      f"{rendering['reused_frames']} unchanged frames {reuse}.")
     if add_to_studio:
         _add_export_to_studio(output, revision, project.resolve().name)
 

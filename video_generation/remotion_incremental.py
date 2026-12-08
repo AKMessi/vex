@@ -1,10 +1,10 @@
-"""Reuse a verified delivery when changes fit within a few locked shot ranges."""
+"""Reuse picture or audio from a verified delivery when the cut permits it."""
 from __future__ import annotations
 
 import json
 import logging
 import os
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any
 
@@ -15,6 +15,7 @@ import config
 from engine import VideoEngineError, _ffmpeg_render_timeout_sec, probe_video
 from vex_visuals.evidence import file_digest, payload_digest
 from video_generation.remotion_project import render_remotion_project, run_remotion_job
+from video_generation.remotion_splice import assemble_picture, independent_ranges, picture_packets
 from video_generation.renderer import CommandRecord, VideoGenerationRuntimeError, _run_logged
 
 
@@ -37,6 +38,7 @@ class ShotReuse:
     delivery: dict[str, Any]
     passes: int
     bundle_fingerprint: str
+    has_audio: bool
 
 
 def _read(path: Path) -> dict:
@@ -120,9 +122,13 @@ def _shot_ranges(before: dict, after: dict) -> tuple[tuple[Range, ...], frozense
     intervals = [(start, start + frames) for start, frames, _ in visible_cues(before) ^ visible_cues(after)]
     old_overlays = {row["id"]: row for row in before.get("overlays", [])}
     new_overlays = {row["id"]: row for row in after.get("overlays", [])}
+    shared = old_overlays.keys() & new_overlays.keys()
+    previous_order = [identity for identity in old_overlays if identity in shared]
+    current_order = [identity for identity in new_overlays if identity in shared]
+    reordered = {old for old, new in zip(previous_order, current_order, strict=True) if old != new}
     for identity in old_overlays.keys() | new_overlays.keys():
         old, new = old_overlays.get(identity), new_overlays.get(identity)
-        if old != new:
+        if old != new or identity in reordered:
             intervals.extend((row["start_frame"], row["start_frame"] + row["duration_frames"])
                              for row in (old, new) if row)
     identity = ("id", "start_frame", "duration_frames")
@@ -149,7 +155,7 @@ def _shot_ranges(before: dict, after: dict) -> tuple[tuple[Range, ...], frozense
     return tuple(ranges), frozenset(changed)
 
 
-def _plan_reuse(source: Path, job: Path) -> ShotReuse:
+def _plan_reuse(source: Path, job: Path, *, allow_packet_copy: bool = False) -> ShotReuse:
     from video_generation.production_timeline import audio_assets
 
     record = _read(source / RECEIPT_NAME)
@@ -158,7 +164,7 @@ def _plan_reuse(source: Path, job: Path) -> ShotReuse:
     if record.get("version") != 1 or signature != payload_digest(record) or delivery.get("passed") is not True:
         raise ValueError("The previous delivery receipt is invalid.")
     passes = record.get("reuse_passes", 0)
-    if type(passes) is not int or not 0 <= passes < MAX_REUSE_PASSES:
+    if type(passes) is not int or passes < 0 or (passes >= MAX_REUSE_PASSES and not allow_packet_copy):
         raise ValueError("Render from the composition to refresh the picture after repeated revisions.")
     before_props = _read(source / "input_props.json")
     after_props = _read(job / "input_props.json")
@@ -186,9 +192,11 @@ def _plan_reuse(source: Path, job: Path) -> ShotReuse:
     output = _local_file(source.resolve(), "final.mp4")
     if file_digest(output) != delivery["output_sha256"]:
         raise ValueError("The previous export no longer matches its receipt.")
-    if not _matches_clock(probe_video(str(output)), before, before["duration_frames"]):
+    metadata = probe_video(str(output))
+    if not _matches_clock(metadata, before, before["duration_frames"]):
         raise ValueError("The previous export has an incompatible MP4 frame clock.")
-    return ShotReuse(output, ranges, changed, delivery, passes, record["bundle_fingerprint"])
+    return ShotReuse(output, ranges, changed, delivery, passes, record["bundle_fingerprint"],
+                     bool(metadata.get("has_audio")))
 
 
 def _matches_clock(metadata: dict, timeline: dict, frames: int) -> bool:
@@ -381,7 +389,18 @@ def render_revision_delivery(
             except OSError:
                 LOGGER.debug("Could not remove the temporary audio mix in %s", job, exc_info=True)
         try:
-            plan = _plan_reuse(source, job)
+            plan = _plan_reuse(source, job, allow_packet_copy=True)
+            audio_copied = plan.has_audio
+            source_picture = None
+            try:
+                candidate = picture_packets(plan.output, timeline["fps"], total)
+                if packet_ranges := independent_ranges(plan.output, candidate, plan.ranges):
+                    source_picture = candidate
+                    plan = replace(plan, ranges=packet_ranges)
+            except (OSError, ValueError, KeyError, TypeError) as exc:
+                LOGGER.debug("Could not verify independent H.264 ranges in %s: %s", plan.output, exc)
+            if source_picture is None and plan.passes >= MAX_REUSE_PASSES:
+                raise ValueError("Render from the composition to refresh the picture after repeated revisions.")
             settings = settings_path.read_bytes()
             try:
                 _write(settings_path, {**json.loads(settings), "render_mode": "video_ranges", "frame_ranges": plan.ranges})
@@ -399,6 +418,34 @@ def render_revision_delivery(
                 raise ValueError("The renderer returned different frame ranges.")
             if runner.get("bundle_fingerprint") != plan.bundle_fingerprint:
                 raise ValueError("The revision loaded a different renderer dependency bundle.")
+            count = sum(end - start for start, end in plan.ranges)
+            if source_picture is not None:
+                try:
+                    output = assemble_picture(
+                        plan.output, source_picture, job, ranges=plan.ranges, fps=timeline["fps"],
+                        audio=audio_copied, commands=commands,
+                    )
+                    metadata = probe_video(str(output))
+                    if not _matches_clock(metadata, timeline, total):
+                        raise ValueError("The assembled output has an incompatible frame clock.")
+                    delivery = check_remotion_delivery(timeline_path, output, metadata, reusable=False)
+                    if not delivery["passed"]:
+                        raise ValueError("The copied picture did not pass delivery verification.")
+                    if file_digest(plan.output) != plan.delivery["output_sha256"]:
+                        raise ValueError("The source delivery changed during picture assembly.")
+                    rendering = {
+                        "mode": "shot_ranges", "assembly": "packet_copy",
+                        "rendered_frames": count, "reused_frames": total - count,
+                        "ranges": expected, "audio_copied": audio_copied,
+                        "source_output_sha256": plan.delivery["output_sha256"],
+                    }
+                    delivery = _attach_rendering(delivery, rendering)
+                    record_delivery(timeline_path, output, delivery, reuse_passes=plan.passes)
+                    return output, metadata, commands, delivery, rendering
+                except (OSError, ValueError, KeyError, TypeError, RuntimeError, VideoEngineError) as exc:
+                    LOGGER.debug("Could not copy picture packets in %s: %s", job, exc)
+            if plan.passes >= MAX_REUSE_PASSES:
+                raise ValueError("Render from the composition to refresh the picture after repeated revisions.")
             command = [config.FFMPEG_PATH, "-hide_banner", "-nostdin", "-v", "error", "-i", str(plan.output)]
             for index, (start, end) in enumerate(plan.ranges):
                 clip = job / "shot-ranges" / f"{index}.mp4"
@@ -430,9 +477,9 @@ def render_revision_delivery(
             audio_copied = bool(metadata.get("has_audio"))
             if audio_copied and _audio_hash(plan.output, job, "source") != _audio_hash(output, job, "revision"):
                 raise ValueError("The copied audio track does not match the source.")
-            count = sum(end - start for start, end in plan.ranges)
             rendering = {
-                "mode": "shot_ranges", "rendered_frames": count, "reused_frames": total - count,
+                "mode": "shot_ranges", "assembly": "reencode",
+                "rendered_frames": count, "reused_frames": total - count,
                 "ranges": expected, "audio_copied": audio_copied,
             }
             delivery = _attach_rendering(delivery, rendering)
